@@ -1,0 +1,30 @@
+# Python bytecode & test caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# QGIS & local temporary outputs
+*.qgz~
+*.log
+qgis_test_profile/
+user_*/
+tmp/
+output/
+cache/
+.DS_Store
+
+# Build artifacts (keep official release ZIP tracked)
+dist/*
+!dist/environmental_data_interpolator.zip
+
+# Private development material
+.private/
+local-notes/
+*_backup.*
+*.bak

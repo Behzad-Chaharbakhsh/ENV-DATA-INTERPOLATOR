@@ -1,0 +1,27 @@
+[general]
+name=Environmental Data Interpolator by BCH
+qgisMinimumVersion=3.28
+qgisMaximumVersion=3.99
+description=Reconstruct, map-match, cross-validate, and visualize urban mobile environmental sensor trajectories with sparse GNSS fixes.
+version=1.0.0
+author=Behzad Chaharbakhsh
+email=b.chaharbakhsh@studenti.polito.it
+about=Environmental Data Interpolator by BCH aligns high-frequency environmental sensor streams with sparse, noisy urban GNSS trajectories, reconstructs missing positions with quantified 95 percent spatial uncertainty, and exports publication-grade maps, charts, and geospatial datasets in QGIS.
+    Supported inputs include Plume Labs Flow 2, Meteotracker, generic air-quality CSVs, KML, GPX, and GeoJSON tracks. Core mathematical methods include iterative multipath spike filtering, Stay-Point M-estimator clustering, Space-Time Prism regime classification, Turn-Damped Monotone Cubic Hermite (PCHIP), Adaptive Rauch-Tung-Striebel (RTS) Kalman smoothing, offline PyQGIS road-network and opt-in OSRM Hidden Markov Model (HMM) Viterbi map-matching, conformal uncertainty calibration, and automated spatial cross-validation.
+    Requires only libraries bundled with stock QGIS (no external pip packages required). If you use this software in academic outputs, please cite it via CITATION.cff.
+tracker=https://github.com/Behzad-Chaharbakhsh/ENV-DATA-INTERPOLATOR/issues
+repository=https://github.com/Behzad-Chaharbakhsh/ENV-DATA-INTERPOLATOR
+homepage=https://github.com/Behzad-Chaharbakhsh/ENV-DATA-INTERPOLATOR
+icon=assets/icon.png
+experimental=False
+deprecated=False
+hasProcessingProvider=True
+category=Vector
+license=GPL-3.0-or-later
+tags=environmental data,air quality,gnss,gps,trajectory,interpolation,map matching,kalman filter,urban planning,mobile sensing
+changelog=1.0.0 - Official QGIS Plugin Repository release:
+    - Added WGS84 ellipsoidal geodesy and antimeridian/polar-safe local Transverse Mercator and UTM projections
+    - Added GNSS multipath spike filter, Stay-Point clustering, and 5-regime Space-Time Prism classifier
+    - Added Turn-Damped Monotone Hermite (PCHIP), Adaptive Kalman-RTS smoother, and Global HMM Viterbi map-matching (offline PyQGIS road layer and opt-in multi-profile OSRM)
+    - Added conformal 95 percent uncertainty ellipses and automated LOOCV and block-holdout spatial cross-validation
+    - Added Processing Toolbox provider, 6-layer publication cartography, ToS-compliant basemaps, vector PDF/SVG/PNG layouts, scientific charts, and standalone HTML5 report

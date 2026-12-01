@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="120" height="160" viewBox="0 0 120 160">
+  <text x="60" y="28" text-anchor="middle" font-family="Liberation Sans, DejaVu Sans, Arial, sans-serif" font-size="24" font-weight="700" fill="#0f172a">N</text>
+  <circle cx="60" cy="96" r="42" fill="none" stroke="#0f172a" stroke-opacity="0.35" stroke-width="2"/>
+  <line x1="12" y1="96" x2="108" y2="96" stroke="#0f172a" stroke-opacity="0.35" stroke-width="1.5"/>
+  <polygon points="60,36 60,114 28,144" fill="#0f172a" stroke="#0f172a" stroke-width="1.5" stroke-linejoin="round"/>
+  <polygon points="60,36 92,144 60,114" fill="#ffffff" stroke="#0f172a" stroke-width="1.5" stroke-linejoin="round"/>
+  <circle cx="60" cy="96" r="4" fill="#0f766e" stroke="#ffffff" stroke-width="1.5"/>
+</svg>

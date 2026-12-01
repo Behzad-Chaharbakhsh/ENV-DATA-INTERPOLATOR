@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+message: "If you use this software in published work, please cite it using the metadata below."
+title: "Environmental Data Interpolator by BCH"
+version: "1.0.0"
+date-released: "2026-12-01"
+repository-code: "https://github.com/Behzad-Chaharbakhsh/ENV-DATA-INTERPOLATOR"
+license: "GPL-3.0-or-later"
+authors:
+  - family-names: "Chaharbakhsh"
+    given-names: "Behzad"
+    email: "b.chaharbakhsh@studenti.polito.it"
+preferred-citation:
+  type: software
+  title: "Environmental Data Interpolator by BCH"
+  authors:
+    - family-names: "Chaharbakhsh"
+      given-names: "Behzad"
+  year: 2026
+  version: "1.0.0"

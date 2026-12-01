@@ -1,0 +1,68 @@
+name: QGIS Plugin CI & Compliance
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pyqgis-qa:
+    name: Headless PyQGIS Lint, Compliance & Test Suite
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+      PYTHONDONTWRITEBYTECODE: "1"
+      QT_QPA_PLATFORM: offscreen
+      QGIS_PREFIX_PATH: /usr
+      PYTHONPATH: /usr/share/qgis/python:/usr/share/qgis/python/plugins
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install QGIS, PyQGIS, GDAL, QtSvg, Xvfb, pytest, and Flake8
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qgis \
+            qgis-providers \
+            python3-qgis \
+            python3-qgis-common \
+            python3-gdal \
+            python3-pyqt5.qtsvg \
+            python3-numpy \
+            python3-matplotlib \
+            python3-pytest \
+            python3-flake8 \
+            fonts-dejavu-core \
+            xvfb
+
+      - name: Run Flake8 static analysis
+        run: |
+          python3 -B -m flake8 --max-line-length=120 environmental_data_interpolator tests scripts
+
+      - name: Verify deterministic ZIP reproducibility & plugins.qgis.org compliance
+        run: |
+          python3 -B scripts/package_plugin.py --output "$RUNNER_TEMP/environmental_data_interpolator.zip"
+          cmp -s dist/environmental_data_interpolator.zip "$RUNNER_TEMP/environmental_data_interpolator.zip"
+          xvfb-run -a python3 -B scripts/validate_qgis_repo_compliance.py dist/environmental_data_interpolator.zip --offline
+
+      - name: Run headless PyQGIS unit & integration tests
+        run: |
+          mkdir -p "$HOME/.cache/qgis-xdg-runtime"
+          chmod 700 "$HOME/.cache/qgis-xdg-runtime"
+          XDG_RUNTIME_DIR="$HOME/.cache/qgis-xdg-runtime" \
+            xvfb-run -a python3 -B -m pytest tests --basetemp="$HOME/.cache/edi_pytest" -q
+
+      - name: Upload verified QGIS plugin ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: environmental_data_interpolator-v1.0.0-zip
+          path: dist/environmental_data_interpolator.zip
+          if-no-files-found: error
