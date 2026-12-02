@@ -1,0 +1,19 @@
+name: Feature / Sensor Support Request
+description: Propose a new mobile environmental sensor format, interpolation feature, or visualization enhancement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Use Case or Sensor Device
+      description: Describe the environmental sensor (e.g., CSV/GPX column header example) or scientific workflow you would like supported.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Enhancement
+      description: How should this work in the QGIS dock or Processing Toolbox?
+    validations:
+      required: true

@@ -1,0 +1,37 @@
+name: Bug Report
+description: Report a bug, crash, CRS/cartography issue, or unexpected sensor parsing behavior
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue! Sharing your QGIS version, OS, and a minimal sample header (without private coordinates if sensitive) helps reproduce and fix it quickly.
+  - type: input
+    id: environment
+    attributes:
+      label: QGIS Version & Operating System
+      placeholder: "e.g., QGIS 3.34.12 LTR on Windows 11 (or macOS / Ubuntu 24.04)"
+    validations:
+      required: true
+  - type: input
+    id: plugin_version
+    attributes:
+      label: Plugin Version
+      placeholder: "e.g., 1.1.0 (installed from QGIS Plugin Manager)"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce & Observed Behavior
+      description: What files/options did you select, what happened, and any Python error traceback if shown?
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+      description: What did you expect the plugin to do instead?
+    validations:
+      required: false
