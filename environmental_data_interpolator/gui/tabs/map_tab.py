@@ -160,10 +160,10 @@ class MapTab(QWidget):
         )
         self.auto_project_check.setChecked(True)
         self.set_project_crs_check = QCheckBox(
-            "Set QGIS project CRS to detected local metric zone when building layers",
+            "Automatically set QGIS Project && Canvas CRS to detected regional metric zone",
             crs_group,
         )
-        self.set_project_crs_check.setChecked(False)
+        self.set_project_crs_check.setChecked(True)
         crs_form.addRow("Detected CRS:", self.detected_crs_label)
         crs_form.addRow("", self.auto_project_check)
         crs_form.addRow("", self.set_project_crs_check)
@@ -290,6 +290,27 @@ class MapTab(QWidget):
         if isinstance(cand, QgsMapCanvas) and not sip.isdeleted(cand):
             return cand
         return None
+
+    def apply_detected_crs(self) -> bool:
+        """Apply detected regional metric CRS (e.g. EPSG:32632 for Turin) to Project and Canvas."""
+        if not self.set_project_crs_check.isChecked():
+            return False
+        crs = self.dock.detected_crs
+        if crs is None or not crs.isValid():
+            return False
+        project = QgsProject.instance()
+        if not is_project_alive(project):
+            return False
+        if project.crs() != crs:
+            project.setCrs(crs)
+        canvas_fn = getattr(self.dock.iface, "mapCanvas", None)
+        cand = canvas_fn() if callable(canvas_fn) else None
+        if cand is not None and not (isinstance(cand, QWidget) and sip.isdeleted(cand)):
+            if callable(getattr(cand, "setDestinationCrs", None)):
+                cand.setDestinationCrs(crs)
+            if callable(getattr(cand, "refresh", None)):
+                cand.refresh()
+        return True
 
     def add_or_activate_basemap(self) -> Optional[QgsRasterLayer]:
         """Explicitly add or activate selected policy-compliant basemap in QgsProject."""
@@ -590,7 +611,7 @@ class MapTab(QWidget):
             safe_qsettings_bool(s.value(f"{p}/auto_project_layers", True), True)  # type: ignore[attr-defined]
         )
         self.set_project_crs_check.setChecked(
-            safe_qsettings_bool(s.value(f"{p}/set_project_crs", False), False)  # type: ignore[attr-defined]
+            safe_qsettings_bool(s.value(f"{p}/set_project_crs", True), True)  # type: ignore[attr-defined]
         )
         self.map_title_edit.setText(
             safe_qsettings_str(
@@ -626,11 +647,16 @@ class MapTab(QWidget):
         sv(f"{p}/page_size", self.page_size_combo.currentText())
         sv(f"{p}/page_orientation", self.selected_orientation())
 
+    def _on_set_project_crs_toggled(self, checked: bool) -> None:
+        if checked and not self.dock._restoring_settings:
+            self.apply_detected_crs()
+
     def connect_settings_signals(self, callback: object) -> None:
         """Connect MapTab controls to dock _save_settings slot."""
         self.auto_add_basemap_check.toggled.connect(callback)  # type: ignore[arg-type]
         self.auto_project_check.toggled.connect(callback)  # type: ignore[arg-type]
         self.set_project_crs_check.toggled.connect(callback)  # type: ignore[arg-type]
+        self.set_project_crs_check.toggled.connect(self._on_set_project_crs_toggled)
         self.map_title_edit.textChanged.connect(callback)  # type: ignore[arg-type]
         self.map_subtitle_edit.textChanged.connect(callback)  # type: ignore[arg-type]
         self.page_size_combo.currentIndexChanged.connect(callback)  # type: ignore[arg-type]

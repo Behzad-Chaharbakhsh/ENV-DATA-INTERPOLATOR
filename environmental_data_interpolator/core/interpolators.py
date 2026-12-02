@@ -444,10 +444,12 @@ def compute_unnormalized_sigmas(
         dt = max(1e-6, float(t_b - t_a))
         u = max(0.0, min(1.0, (float(timestamp) - float(t_a)) / dt))
         bridge = u * (1.0 - u)
-        diff_var = sig_dw * sig_dw + d_par * dt * bridge + (sv_par * dt * bridge) ** 2
-        prism_lim = max(sig_dw, v_max * dt * math.sqrt(max(0.0, bridge)))
+        dt_eff = min(dt, 600.0)
+        diff_var = sig_dw * sig_dw + d_par * dt_eff * bridge + (sv_par * dt_eff * bridge) ** 2
+        prism_lim = max(sig_dw, min(35.0, v_max * dt_eff * math.sqrt(max(0.0, bridge))))
         sig_0 = min(math.sqrt(diff_var), prism_lim)
-        return sig_0, sig_0, None
+        dwell_cap_95 = max(CHI2_2D_95_SCALE * sig_dw, 55.0)
+        return sig_0, sig_0, dwell_cap_95
 
     if regime == "transit_interpolated":
         dt = max(1e-6, float((t_b or 1.0) - (t_a or 0.0)))
@@ -489,6 +491,15 @@ def compute_unnormalized_sigmas(
             sig_perp = min(math.sqrt(perp_var), math.sqrt(b_stp_sq), sig_par)
 
         stp_cap_95 = max(CHI2_2D_95_SCALE * math.sqrt(sig_end_sq), math.sqrt(a_stp_sq + b_stp_sq))
+        if dt > 1800.0:
+            corridor_cap_95 = max(
+                120.0,
+                1.6 * d_m + CHI2_2D_95_SCALE * math.sqrt(sig_end_sq),
+            )
+            stp_cap_95 = min(stp_cap_95, corridor_cap_95)
+            max_sig0 = corridor_cap_95 / CHI2_2D_95_SCALE
+            sig_par = min(sig_par, max_sig0)
+            sig_perp = min(sig_perp, sig_par)
         return sig_par, sig_perp, stp_cap_95
 
     # boundary_hold (including opt-in coarse_long_gap_hold)

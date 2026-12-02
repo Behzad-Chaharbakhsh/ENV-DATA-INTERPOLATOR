@@ -2047,6 +2047,42 @@ def detect_stay_points(
     return cluster_ids, clusters
 
 
+def is_dwell_interval(
+    d_m: float,
+    dt_s: float,
+    same_cluster: bool,
+    options: EngineOptions,
+) -> bool:
+    """Return True if interval (d_m, dt_s) represents a regular or extended stationary stay."""
+    r_dwell = float(options.dwell_radius_m)
+    t_dwell_min = float(options.dwell_min_seconds)
+    max_dwell_gap = float(options.max_dwell_gap_seconds)
+    if (same_cluster or (d_m <= r_dwell and dt_s >= t_dwell_min)) and dt_s <= max_dwell_gap:
+        return True
+    ext_max_s = float(getattr(options, "extended_dwell_max_gap_seconds", 0.0) or 0.0)
+    ext_rad_m = float(getattr(options, "extended_dwell_radius_m", 85.0) or 85.0)
+    if ext_max_s > 0.0 and dt_s >= t_dwell_min and dt_s <= ext_max_s and d_m <= max(r_dwell, ext_rad_m):
+        return True
+    return False
+
+
+def is_transit_interval(
+    d_m: float,
+    dt_s: float,
+    options: EngineOptions,
+) -> tuple[bool, str]:
+    """Return (is_valid_transit, movement_mode) for active movement intervals."""
+    max_interp_gap = float(options.max_interpolation_gap_seconds)
+    if dt_s <= 0.0 or dt_s > max_interp_gap:
+        return False, "unknown"
+    t_mode = classify_transit_speed(d_m / max(dt_s, 1e-6))
+    if t_mode == "unknown":
+        return False, "unknown"
+    if dt_s > 2400.0 and d_m > 3500.0:
+        return False, "unknown"
+    return True, t_mode
+
+
 def segment_sessions(
     clean_en: np.ndarray,
     clean_ts: np.ndarray,
@@ -2060,22 +2096,13 @@ def segment_sessions(
 
     session_ids = np.ones(m_pos, dtype=int)
     cur_session = 1
-    r_dwell = float(options.dwell_radius_m)
-    t_dwell_min = float(options.dwell_min_seconds)
-    max_dwell_gap = float(options.max_dwell_gap_seconds)
-    max_interp_gap = float(options.max_interpolation_gap_seconds)
 
     for k in range(m_pos - 1):
         dt_k = float(clean_ts[k + 1] - clean_ts[k])
         d_k = float(np.hypot(*(clean_en[k + 1] - clean_en[k])))
         same_cluster = bool(cluster_ids[k] > 0 and cluster_ids[k] == cluster_ids[k + 1])
-        is_dwell_bridge = (
-            same_cluster or (d_k <= r_dwell and dt_k >= t_dwell_min)
-        ) and (dt_k <= max_dwell_gap)
-        is_transit_bridge = (
-            dt_k <= max_interp_gap
-            and classify_transit_speed(d_k / max(dt_k, 1e-6)) != "unknown"
-        )
+        is_dwell_bridge = is_dwell_interval(d_k, dt_k, same_cluster, options)
+        is_transit_bridge, _ = is_transit_interval(d_k, dt_k, options)
         if not (is_dwell_bridge or is_transit_bridge):
             cur_session += 1
         session_ids[k + 1] = cur_session
@@ -2192,11 +2219,16 @@ def classify_measure_record(
         gap = float(clean_ts[next_k] - clean_ts[prev_k])
         d_ab = float(np.hypot(*(clean_en[next_k] - clean_en[prev_k])))
 
-        # Priority 2: dwell_hold
+        # Priority 2: dwell_hold (including extended same-location stationary holds)
         same_cl = bool(cluster_ids[prev_k] > 0 and cluster_ids[prev_k] == cluster_ids[next_k])
-        if (
-            same_cl or (d_ab <= float(options.dwell_radius_m) and gap >= float(options.dwell_min_seconds))
-        ) and gap <= float(options.max_dwell_gap_seconds):
+        if is_dwell_interval(d_ab, gap, same_cl, options):
+            eff_cid: Optional[int] = None
+            if same_cl:
+                eff_cid = int(cluster_ids[prev_k])
+            elif int(cluster_ids[prev_k]) > 0:
+                eff_cid = int(cluster_ids[prev_k])
+            elif int(cluster_ids[next_k]) > 0:
+                eff_cid = int(cluster_ids[next_k])
             return MeasureClassification(
                 regime="dwell_hold",
                 movement_mode="stationary",
@@ -2206,13 +2238,12 @@ def classify_measure_record(
                 gap_seconds=round(gap, 4),
                 anchor_distance_m=round(d_ab, 3),
                 session_id=int(session_ids[prev_k]),
-                dwell_cluster_id=int(cluster_ids[prev_k]) if same_cl else None,
+                dwell_cluster_id=eff_cid,
             )
 
         # Priority 3: transit_interpolated
-        spd = d_ab / max(gap, 1e-6)
-        t_mode = classify_transit_speed(spd)
-        if gap <= float(options.max_interpolation_gap_seconds) and t_mode != "unknown":
+        ok_tr, t_mode = is_transit_interval(d_ab, gap, options)
+        if ok_tr:
             return MeasureClassification(
                 regime="transit_interpolated",
                 movement_mode=t_mode,

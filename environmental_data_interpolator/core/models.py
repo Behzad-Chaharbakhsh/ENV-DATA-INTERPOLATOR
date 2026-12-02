@@ -265,6 +265,11 @@ class EngineOptions:
     osrm_base_url: str = ""
     max_snap_distance_m: float = 120.0
     conformal_calibrate: bool = True
+    smart_autopilot: bool = False
+    auto_fetch_osm_streets: bool = False
+    overpass_url: str = "https://overpass-api.de/api/interpreter"
+    extended_dwell_max_gap_seconds: float = 0.0
+    extended_dwell_radius_m: float = 85.0
 
 
 @dataclass

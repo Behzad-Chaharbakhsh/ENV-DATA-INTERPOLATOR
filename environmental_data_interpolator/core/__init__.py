@@ -10,7 +10,7 @@ from .io_handlers import (
     write_merged_csv,
     write_merged_geojson,
 )
-from .merge_engine import MergeEngine
+from .merge_engine import MergeEngine, infer_smart_engine_options
 from .models import (
     EngineOptions,
     LonLat,
@@ -23,6 +23,7 @@ from .models import (
     TrajectorySegment,
     ValidationReport,
 )
+from .osm_fetcher import OverpassStreetFetcher
 from .validation import CrossValidator
 
 __all__ = [
@@ -35,9 +36,11 @@ __all__ = [
     "MergedRecord",
     "MergeResult",
     "MethodValidationMetrics",
+    "OverpassStreetFetcher",
     "PositionRecord",
     "TrajectorySegment",
     "ValidationReport",
+    "infer_smart_engine_options",
     "load_measures_csv",
     "load_positions_file",
     "write_merged_csv",

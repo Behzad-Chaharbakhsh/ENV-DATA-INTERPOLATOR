@@ -13,7 +13,7 @@ from qgis.core import (
 from qgis.PyQt import sip
 from qgis.PyQt.QtCore import QSettings, QTimer
 from qgis.PyQt.QtGui import QCloseEvent
-from qgis.PyQt.QtWidgets import QDockWidget, QFrame, QScrollArea, QTabWidget, QVBoxLayout, QWidget
+from qgis.PyQt.QtWidgets import QDockWidget, QScrollArea, QTabWidget, QVBoxLayout, QWidget
 
 from ..cartography.compat import LOG_TAG, is_layer_alive, is_project_alive, resolve_safe_export_dir
 from ..cartography.layers import LayerBundle
@@ -25,15 +25,11 @@ from ..core.tasks import (
 )
 from ..core.validation import CrossValidator
 from .tabs import LEGACY_DOCK_METHOD_MAP, ChartsTab, InfoTab, InputTab, LayersTab, MapTab, MergeTab
-from .widgets.branding import BrandRibbonBanner
+from .widgets.branding import BrandRibbonBanner, make_width_clamped_scroll
 
 
 def _wrap_scroll(panel: QWidget, parent: QWidget) -> QScrollArea:
-    scroll = QScrollArea(parent)
-    scroll.setWidgetResizable(True)
-    scroll.setFrameShape(QFrame.Shape.NoFrame)
-    scroll.setWidget(panel)
-    return scroll
+    return make_width_clamped_scroll(panel, parent)
 
 
 class EnvDataInterpolatorDock(QDockWidget):
@@ -258,6 +254,12 @@ class EnvDataInterpolatorDock(QDockWidget):
 
     def _apply_merge_result(self, result: MergeResult) -> None:
         self.merge_result = result
+        epsg = result.diagnostics.detected_projected_epsg
+        if epsg is not None:
+            crs = QgsCoordinateReferenceSystem.fromEpsgId(int(epsg))
+            if crs.isValid():
+                self.detected_crs = crs
+        self.map_panel.apply_detected_crs()
         self.merge_panel.merge_progress_bar.setValue(100)
         self.merge_panel.merge_status_label.setText(
             f"Merged {len(result.records):,} records ({result.diagnostics.resolved_count:,} resolved)."
@@ -266,9 +268,7 @@ class EnvDataInterpolatorDock(QDockWidget):
         self.merge_panel.export_geojson_button.setEnabled(True)
         self.layers_panel.populate_symbology_fields(result.numeric_fields)
         self.charts_panel.populate_chart_fields(result.numeric_fields)
-        self.merge_panel.merge_summary_text.setPlainText(
-            self.merge_panel.format_diagnostics_summary(result, self.cv_report)
-        )
+        self.merge_panel.render_summary(result, self.cv_report)
         self.charts_panel.refresh_chart()
 
     def _apply_cv_report(self, report: ValidationReport) -> None:
@@ -277,9 +277,7 @@ class EnvDataInterpolatorDock(QDockWidget):
         self.merge_panel.merge_status_label.setText(
             f"CV complete — best: {report.best_method} (median {report.best_median_error_m:.2f} m)."
         )
-        self.merge_panel.merge_summary_text.setPlainText(
-            self.merge_panel.format_diagnostics_summary(self.merge_result, report)
-        )
+        self.merge_panel.render_summary(self.merge_result, report)
         if self.merge_result is not None:
             self.charts_panel.refresh_chart()
 

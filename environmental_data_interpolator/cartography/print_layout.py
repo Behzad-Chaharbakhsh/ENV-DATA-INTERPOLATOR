@@ -406,7 +406,18 @@ def _compute_padded_map_extent(
     wgs84 = QgsCoordinateReferenceSystem.fromEpsgId(4326)
     union_bbox: Optional[QgsRectangle] = None
 
-    for lyr in bundle.all_layers():
+    root = project.layerTreeRoot() if is_project_alive(project) else None
+    all_bundle_layers = bundle.all_layers()
+    visible_bundle_layers = [
+        lyr
+        for lyr in all_bundle_layers
+        if root is None
+        or root.findLayer(lyr.id()) is None
+        or root.findLayer(lyr.id()).isVisible()
+    ]
+    extent_layers = visible_bundle_layers if visible_bundle_layers else all_bundle_layers
+
+    for lyr in extent_layers:
         if lyr.featureCount() <= 0:
             continue
         tb = _layer_extent_in_map_crs(lyr, map_crs, project)
@@ -966,10 +977,15 @@ def _prune_legend_group_node(
     return kept_rows, max_pts_chars, max_aux_chars
 
 
-def _count_raw_legend_rows(bundle: LayerBundle) -> int:
+def _count_raw_legend_rows(
+    bundle: LayerBundle,
+    visible_ids: Optional[set[str]] = None,
+) -> int:
     rows = 0
     pts_id = bundle.points_layer.id() if is_layer_alive(bundle.points_layer) else ""
     for lyr in bundle.all_layers():
+        if visible_ids is not None and lyr.id() not in visible_ids:
+            continue
         rend = lyr.renderer()
         n_it = len(rend.legendSymbolItems()) if rend is not None else 0
         if lyr.id() == pts_id:
@@ -1042,10 +1058,17 @@ def _configure_vector_legend(
     else:
         row_threshold = 15
 
-    est_rows = _count_raw_legend_rows(bundle)
+    all_bundle_ids = {lyr.id() for lyr in bundle.all_layers()}
+    map_layer_ids = {lyr.id() for lyr in map_item.layers() if is_layer_alive(lyr)}
+    visible_bundle_ids = all_bundle_ids & map_layer_ids
+    allowed_ids = visible_bundle_ids if visible_bundle_ids else all_bundle_ids
+
+    est_rows = _count_raw_legend_rows(bundle, visible_ids=allowed_ids)
     use_two_cols = est_rows > row_threshold or (is_portrait and est_rows > 8)
     show_fullwidth_pts_subhdr = bool(
-        active_field and is_layer_alive(bundle.points_layer)
+        active_field
+        and is_layer_alive(bundle.points_layer)
+        and bundle.points_layer.id() in allowed_ids
     )
 
     if show_fullwidth_pts_subhdr:
@@ -1078,7 +1101,6 @@ def _configure_vector_legend(
     legend.setBackgroundEnabled(False)
     legend.setFrameEnabled(False)
 
-    allowed_ids = {lyr.id() for lyr in bundle.all_layers()}
     pts_id = bundle.points_layer.id() if is_layer_alive(bundle.points_layer) else ""
     lmodel = legend.model()
     total_rows, max_pts_chars, max_aux_chars = _prune_legend_group_node(
@@ -1266,7 +1288,12 @@ def _format_stats_and_cv_text(
             )
 
     crs_id = map_crs.authid() or "EPSG:4326"
-    lines.append(f"Map CRS: {crs_id} (WGS84 Ellipsoid)")
+    crs_desc = (
+        map_crs.description().strip()
+        if (map_crs.isValid() and map_crs.description().strip())
+        else "WGS84 Ellipsoid"
+    )
+    lines.append(f"Map CRS: {crs_id} ({crs_desc})")
     return "\n".join(lines)
 
 

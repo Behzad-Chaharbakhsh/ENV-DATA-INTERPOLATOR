@@ -74,7 +74,7 @@ class EnvDataInterpolatorProvider(QgsProcessingProvider):
 
     def versionInfo(self) -> str:
         """Return semantic version string of the provider."""
-        return "1.0.0"
+        return "1.1.0"
 
     def icon(self) -> QIcon:
         """Load raster plugin icon with vector SVG fallback."""

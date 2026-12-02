@@ -34,9 +34,11 @@ from .symbology import (
     OKABE_ITO_PALETTE,
     SUPPORTED_CLASSIFICATIONS,
     SUPPORTED_COLOR_RAMPS,
+    StationaryHubSummary,
     apply_publication_symbology,
     resolve_color_ramp,
     resolve_who_aqi_bands,
+    summarize_stationary_hubs,
 )
 
 __all__ = [
@@ -48,6 +50,7 @@ __all__ = [
     "QAction",
     "SUPPORTED_CLASSIFICATIONS",
     "SUPPORTED_COLOR_RAMPS",
+    "StationaryHubSummary",
     "add_or_activate_basemap",
     "apply_publication_symbology",
     "build_trajectory_layers",
@@ -64,4 +67,5 @@ __all__ = [
     "resolve_safe_export_dir",
     "resolve_who_aqi_bands",
     "save_layer_default_style",
+    "summarize_stationary_hubs",
 ]

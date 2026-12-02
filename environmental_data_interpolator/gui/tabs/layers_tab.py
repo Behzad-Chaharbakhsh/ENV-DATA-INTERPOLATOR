@@ -4,15 +4,19 @@
 
 from __future__ import annotations
 
+import html
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional, Sequence
 
 from qgis.core import (
+    QgsCoordinateReferenceSystem,
     QgsCoordinateTransform,
     QgsProject,
     QgsRectangle,
     QgsVectorLayer,
 )
+from qgis.PyQt import sip
+from qgis.PyQt.QtCore import QEvent, QTimer
 from qgis.PyQt.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -22,9 +26,9 @@ from qgis.PyQt.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLineEdit,
-    QPlainTextEdit,
     QPushButton,
     QSpinBox,
+    QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
@@ -42,11 +46,13 @@ from ...core.tasks import (
     safe_qsettings_int,
     safe_qsettings_str,
 )
+from ..widgets.branding import resolve_panel_theme
 
 if TYPE_CHECKING:
     from ..dock_widget import EnvDataInterpolatorDock
 
 SURFACE_MODE_ITEMS: tuple[tuple[str, str], ...] = (
+    ("Stationary Dwell Hubs & Street Corridors", "dwell_hubs"),
     ("Spatial Hex Grid", "hex_grid"),
     ("Street Corridor Ribbon", "corridor_ribbon"),
     ("Dwell-Hub 2.5D Extruded Columns", "columns_25d"),
@@ -61,6 +67,93 @@ _CATEGORICAL_SYMBOLOGY_FIELDS: tuple[str, ...] = (
 )
 
 
+def _pick_preferred_pollutant_field(numeric_fields: Sequence[str]) -> str:
+    for col in numeric_fields:
+        low = col.lower()
+        if "aqi" not in low and any(
+            k in low for k in ("pm 2.5", "pm2.5", "no2", "pm 10", "pm10", "voc", "pm 1")
+        ):
+            return col
+    if numeric_fields:
+        return numeric_fields[0]
+    return "confidence_score"
+
+
+class _StatusLogBrowser(QTextBrowser):
+    """Theme-adaptive HTML status log browser preserving QPlainTextEdit.appendPlainText API."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setReadOnly(True)
+        self._entries: list[str] = []
+        self._card_state: Optional[dict[str, object]] = None
+
+    def set_card_state(self, state: dict[str, object]) -> None:
+        self._card_state = dict(state)
+        self.render_html()
+
+    def appendPlainText(self, text: str) -> None:  # noqa: N802
+        msg = str(text or "").strip()
+        if msg:
+            self._entries.append(msg)
+            self._entries = self._entries[-6:]
+        self.render_html()
+
+    def clear(self) -> None:
+        self._entries.clear()
+        self._card_state = None
+        super().clear()
+
+    def render_html(self) -> None:
+        if self._card_state is None and not self._entries:
+            super().clear()
+            return
+        t = resolve_panel_theme(self, use_base_role=True)
+        bdr = t["tbl_border"]
+        font_stack = "'Segoe UI', Inter, Calibri, 'DejaVu Sans', sans-serif"
+        parts: list[str] = [
+            f"<div style=\"font-family:{font_stack}; font-size:7.8pt; "
+            f"line-height:1.32; color:{t['text']};\">"
+        ]
+        if self._card_state is not None:
+            st = self._card_state
+            grp = html.escape(str(st.get("group_name", "Environmental Trajectory")))
+            fld = html.escape(str(st.get("field", "")))
+            ramp = html.escape(str(st.get("ramp", "Viridis")))
+            crs_txt = html.escape(str(st.get("crs", "Auto Metric")))
+            vis_list = [html.escape(str(x)) for x in st.get("visible_layers", [])]  # type: ignore[union-attr]
+            hid_list = [html.escape(str(x)) for x in st.get("hidden_layers", [])]  # type: ignore[union-attr]
+            parts.append(
+                f"<div style='background-color:{t['banner_bg']}; color:{t['banner_fg']}; "
+                "padding:4px 7px; border-radius:4px; margin-bottom:4px;'>"
+                f"<b>&#10003; {grp}</b> &middot; "
+                f"<span style='color:{t['banner_sub']};'>CRS: <b>{crs_txt}</b></span></div>"
+                f"<table width='100%' cellspacing='0' cellpadding='0' style='border-collapse:collapse;'>"
+                f"<tr><td style='padding:2px 5px; border:1px solid {bdr}; width:30%;'><b>Styled By</b></td>"
+                f"<td style='padding:2px 5px; border:1px solid {bdr};'><b>{fld}</b> "
+                f"<span style='color:{t['muted']};'>({ramp})</span></td></tr>"
+                f"<tr style='background-color:{t['tbl_alt_bg']};'>"
+                f"<td style='padding:2px 5px; border:1px solid {bdr};'><b>Visible ({len(vis_list)})</b></td>"
+                f"<td style='padding:2px 5px; border:1px solid {bdr};'>"
+                f"{', '.join(vis_list) if vis_list else 'None'}</td></tr>"
+            )
+            if hid_list:
+                parts.append(
+                    f"<tr><td style='padding:2px 5px; border:1px solid {bdr};'>"
+                    f"<span style='color:{t['muted']};'>Optional Off</span></td>"
+                    f"<td style='padding:2px 5px; border:1px solid {bdr}; color:{t['muted']};'>"
+                    f"{', '.join(hid_list)}</td></tr>"
+                )
+            parts.append("</table>")
+        if self._entries:
+            recent = "<br/>".join(f"&bull; {html.escape(e)}" for e in reversed(self._entries[-3:]))
+            parts.append(
+                f"<div style='margin-top:4px; color:{t['muted']}; font-size:7.3pt;'>{recent}</div>"
+            )
+        parts.append("</div>")
+        self.setHtml("".join(parts))
+
+
 class LayersTab(QWidget):
     """Modular QGIS tab building the 6-layer hierarchy, GeoPackage styles, and color ramps."""
 
@@ -71,12 +164,13 @@ class LayersTab(QWidget):
     ) -> None:
         super().__init__(parent)
         self.dock = dock
+        self._user_selected_symbology_field: bool = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(10)
 
-        build_group = QGroupBox("6-Layer Trajectory Hierarchy && GeoPackage Persistence", self)
+        build_group = QGroupBox("QGIS Map Layers && GeoPackage Export", self)
         b_form = QFormLayout(build_group)
         b_form.setSpacing(7)
 
@@ -91,8 +185,14 @@ class LayersTab(QWidget):
         self.cell_size_spin.setSuffix(" m")
         self.cell_size_spin.setValue(40.0)
 
+        self.show_uncertainty_check = QCheckBox(
+            "Show 95% uncertainty ellipses on map", build_group
+        )
+        self.show_uncertainty_check.setChecked(False)
+        self.show_uncertainty_check.toggled.connect(self._on_uncertainty_visibility_toggled)
+
         self.gpkg_persist_check = QCheckBox(
-            "Persist layers && embedded styles in GeoPackage (.gpkg)", build_group
+            "Save layers && styles in GeoPackage (.gpkg)", build_group
         )
         self.gpkg_persist_check.setChecked(False)
 
@@ -106,33 +206,44 @@ class LayersTab(QWidget):
 
         b_form.addRow("Exposure Surface:", self.surface_mode_combo)
         b_form.addRow("Surface Cell / Width:", self.cell_size_spin)
+        b_form.addRow("", self.show_uncertainty_check)
         b_form.addRow("", self.gpkg_persist_check)
         b_form.addRow("GeoPackage Path:", gpkg_row)
 
-        btn_row1 = QHBoxLayout()
-        self.build_layers_button = QPushButton("Build 6-Layer Group", build_group)
+        self.build_layers_button = QPushButton("Add Trajectory Layers to Map", build_group)
+        self.build_layers_button.setToolTip(
+            "Adds the styled trajectory layer group (Sensor Measurements, GPS Anchors, "
+            "Street Routes, Exposure Surface, and optional Uncertainty Ellipses) to QGIS "
+            "and sets the regional metric CRS immediately."
+        )
+        self.create_columns_button = QPushButton("2.5D Columns", build_group)
+        self.create_columns_button.setToolTip(
+            "Switches Exposure Surface to 2.5D Extruded Columns and adds the layer group to QGIS."
+        )
         self.add_points_button = QPushButton("Add Points Layer", build_group)
+        self.add_points_button.setVisible(False)
         self.add_routes_button = QPushButton("Add Routes Layer", build_group)
+        self.add_routes_button.setVisible(False)
+
         self.build_layers_button.clicked.connect(
             lambda _checked=False: self.build_layers_bundle()
         )
-        self.add_points_button.clicked.connect(lambda _checked=False: self.add_points_layer())
-        self.add_routes_button.clicked.connect(lambda _checked=False: self.add_routes_layer())
-        btn_row1.addWidget(self.build_layers_button)
-        btn_row1.addWidget(self.add_points_button)
-        btn_row1.addWidget(self.add_routes_button)
-        b_form.addRow("Layer Actions:", btn_row1)
-
-        btn_row2 = QHBoxLayout()
-        self.create_columns_button = QPushButton("Create 2.5D Columns", build_group)
-        self.export_gpkg_button = QPushButton("Export GeoPackage (.gpkg)", build_group)
         self.create_columns_button.clicked.connect(
             lambda _checked=False: self.create_columns_layer()
         )
+        self.add_points_button.clicked.connect(lambda _checked=False: self.add_points_layer())
+        self.add_routes_button.clicked.connect(lambda _checked=False: self.add_routes_layer())
+        b_form.addRow("Map Layers:", self.build_layers_button)
+
+        btn_row2 = QHBoxLayout()
+        self.export_gpkg_button = QPushButton("Export GeoPackage (.gpkg)", build_group)
+        self.export_gpkg_button.setToolTip(
+            "Save all trajectory layers and embedded QGIS styles into a single portable .gpkg file."
+        )
         self.export_gpkg_button.clicked.connect(self.export_gpkg)
         btn_row2.addWidget(self.create_columns_button)
-        btn_row2.addWidget(self.export_gpkg_button)
-        b_form.addRow("Surface && GPKG:", btn_row2)
+        btn_row2.addWidget(self.export_gpkg_button, 1)
+        b_form.addRow("3D & Save:", btn_row2)
 
         layout.addWidget(build_group)
 
@@ -142,6 +253,7 @@ class LayersTab(QWidget):
 
         self.symbology_combo = QComboBox(sym_group)
         self.symbology_combo.addItems(list(_CATEGORICAL_SYMBOLOGY_FIELDS))
+        self.symbology_combo.activated.connect(self._on_user_symbology_selected)
 
         self.color_ramp_combo = QComboBox(sym_group)
         self.color_ramp_combo.addItems(list(SUPPORTED_COLOR_RAMPS))
@@ -154,7 +266,7 @@ class LayersTab(QWidget):
         self.class_count_spin.setValue(7)
 
         self.who_bands_check = QCheckBox(
-            "Use WHO 2021 / EU AQI health thresholds when available", sym_group
+            "Use WHO 2021 / EU AQI health bands", sym_group
         )
         self.who_bands_check.setChecked(False)
 
@@ -170,22 +282,37 @@ class LayersTab(QWidget):
         s_form.addRow("", self.apply_symbology_button)
         layout.addWidget(sym_group)
 
-        log_group = QGroupBox("Cartography && Layer Status Log", self)
+        log_group = QGroupBox("Cartography && Layer Status", self)
         log_layout = QVBoxLayout(log_group)
-        self.layers_log_text = QPlainTextEdit(log_group)
-        self.layers_log_text.setReadOnly(True)
+        self.layers_log_text = _StatusLogBrowser(log_group)
         self.layers_log_text.setMinimumHeight(110)
+        self.layers_log_text.setPlaceholderText(
+            "Click 'Add Trajectory Layers to Map' after running Merge to view active map layers, "
+            "CRS, and pollutant color styling here."
+        )
         log_layout.addWidget(self.layers_log_text)
         layout.addWidget(log_group, 1)
+
+    def _on_user_symbology_selected(self, _idx: int = 0) -> None:
+        self._user_selected_symbology_field = True
+
+    def changeEvent(self, event: Optional[QEvent]) -> None:  # noqa: N802
+        """Re-render status card when QGIS UI palette changes."""
+        super().changeEvent(event)
+        if event is not None and event.type() in (
+            QEvent.Type.PaletteChange,
+            QEvent.Type.StyleChange,
+        ):
+            self.layers_log_text.render_html()
 
     def selected_surface_mode(self) -> str:
         """Return canonical surface mode token."""
         data = self.surface_mode_combo.currentData()
-        return str(data) if isinstance(data, str) and data else "hex_grid"
+        return str(data) if isinstance(data, str) and data else "dwell_hubs"
 
     def set_surface_mode(self, mode: str) -> None:
         """Select surface mode by canonical token or label."""
-        norm = str(mode or "hex_grid").strip()
+        norm = str(mode or "dwell_hubs").strip()
         idx = self.surface_mode_combo.findData(norm)
         if idx >= 0:
             self.surface_mode_combo.setCurrentIndex(idx)
@@ -195,19 +322,23 @@ class LayersTab(QWidget):
             self.surface_mode_combo.setCurrentIndex(t_idx)
 
     def populate_symbology_fields(self, numeric_fields: Sequence[str]) -> None:
-        """Refresh symbology_combo preserving user choice or preferring first pollutant field."""
+        """Populate symbology_combo with environmental pollutants first, auto-selecting primary pollutant."""
         prev = self.symbology_combo.currentText().strip()
         self.symbology_combo.blockSignals(True)
         self.symbology_combo.clear()
-        items = list(_CATEGORICAL_SYMBOLOGY_FIELDS)
+        items: list[str] = []
         for nf in numeric_fields:
-            if nf not in items:
+            if nf and nf not in items:
                 items.append(nf)
+        for cat in _CATEGORICAL_SYMBOLOGY_FIELDS:
+            if cat not in items:
+                items.append(cat)
         self.symbology_combo.addItems(items)
-        if prev and prev in items:
+        preferred = _pick_preferred_pollutant_field(numeric_fields)
+        if self._user_selected_symbology_field and prev and prev in items:
             self.symbology_combo.setCurrentText(prev)
-        elif numeric_fields:
-            self.symbology_combo.setCurrentText(numeric_fields[0])
+        elif preferred in items:
+            self.symbology_combo.setCurrentText(preferred)
         self.symbology_combo.blockSignals(False)
 
     def browse_gpkg_path(self, path: Optional[str | Path] = None) -> Optional[Path]:
@@ -228,7 +359,7 @@ class LayersTab(QWidget):
         return out
 
     def _zoom_canvas_to_layer(self, layer: Optional[QgsVectorLayer]) -> None:
-        """Zoom iface.mapCanvas() safely when available and layer has a finite extent."""
+        """Zoom iface.mapCanvas() safely using the active project/detected metric CRS."""
         project = QgsProject.instance()
         if not is_layer_alive(layer, project) or not isinstance(layer, QgsVectorLayer):
             return
@@ -241,15 +372,82 @@ class LayersTab(QWidget):
             return
         padded = QgsRectangle(ext)
         padded.scale(1.12)
-        dest_crs_fn = getattr(canvas, "mapSettings", None)
-        if callable(dest_crs_fn):
-            ms = dest_crs_fn()
-            dest_crs = ms.destinationCrs() if ms is not None else layer.crs()
-            if dest_crs.isValid() and layer.crs().isValid() and dest_crs != layer.crs():
-                xform = QgsCoordinateTransform(layer.crs(), dest_crs, project)
-                padded = xform.transformBoundingBox(padded)
+
+        target_crs = project.crs()
+        if not target_crs.isValid():
+            dest_crs_fn = getattr(canvas, "mapSettings", None)
+            if callable(dest_crs_fn):
+                ms = dest_crs_fn()
+                if ms is not None:
+                    target_crs = ms.destinationCrs()
+        if callable(getattr(canvas, "setDestinationCrs", None)) and target_crs.isValid():
+            canvas.setDestinationCrs(target_crs)
+        if target_crs.isValid() and layer.crs().isValid() and target_crs != layer.crs():
+            xform = QgsCoordinateTransform(layer.crs(), target_crs, project)
+            padded = xform.transformBoundingBox(padded)
         canvas.setExtent(padded)
         if callable(getattr(canvas, "refresh", None)):
+            canvas.refresh()
+
+    def _refresh_status_card(
+        self,
+        bundle: Optional[LayerBundle],
+        target_field: str = "",
+    ) -> None:
+        project = QgsProject.instance()
+        if bundle is None or not is_project_alive(project):
+            return
+        root = project.layerTreeRoot()
+        vis_layers: list[str] = []
+        hid_layers: list[str] = []
+        for lyr in bundle.all_layers():
+            if not is_layer_alive(lyr, project):
+                continue
+            node = root.findLayer(lyr.id())
+            if node is not None and not node.isVisible():
+                hid_layers.append(lyr.name())
+            else:
+                vis_layers.append(lyr.name())
+        crs_auth = project.crs().authid() if project.crs().isValid() else "Auto Metric"
+        eff_field = (
+            target_field
+            or self.symbology_combo.currentText().strip()
+            or "confidence_score"
+        )
+        ramp_txt = self.color_ramp_combo.currentText().strip() or "Viridis"
+        cls_txt = self.classification_combo.currentText().strip() or "Quantile"
+        if self.who_bands_check.isChecked():
+            ramp_label = f"{ramp_txt} · WHO/EU Bands"
+        else:
+            ramp_label = f"{ramp_txt} · {cls_txt}"
+        self.layers_log_text.set_card_state(
+            {
+                "group_name": bundle.group_name,
+                "crs": crs_auth,
+                "field": eff_field,
+                "ramp": ramp_label,
+                "visible_layers": vis_layers,
+                "hidden_layers": hid_layers,
+            }
+        )
+
+    def _on_uncertainty_visibility_toggled(self, checked: bool) -> None:
+        """Toggle live visibility of 95% Positional Uncertainty Ellipses in QgsProject."""
+        project = QgsProject.instance()
+        bundle = self.dock.layer_bundle
+        if (
+            not is_project_alive(project)
+            or bundle is None
+            or not is_layer_alive(bundle.uncertainty_layer, project)
+        ):
+            return
+        node = project.layerTreeRoot().findLayer(bundle.uncertainty_layer.id())
+        if node is not None:
+            node.setItemVisibilityChecked(bool(checked))
+        self._refresh_status_card(bundle)
+        canvas_fn = getattr(self.dock.iface, "mapCanvas", None)
+        canvas = canvas_fn() if callable(canvas_fn) else None
+        if canvas is not None and callable(getattr(canvas, "refresh", None)):
             canvas.refresh()
 
     def build_layers_bundle(
@@ -282,14 +480,29 @@ class LayersTab(QWidget):
             self.dock._notify_error("QgsProject.instance() is unavailable.")
             return None
 
+        # Set regional metric CRS BEFORE adding the first EPSG:4326 layer so an empty
+        # QGIS project never adopts EPSG:4326 from the first inserted layer on 1st click!
+        epsg = self.dock.merge_result.diagnostics.detected_projected_epsg
+        if epsg is not None and (
+            self.dock.detected_crs is None or not self.dock.detected_crs.isValid()
+        ):
+            crs_cand = QgsCoordinateReferenceSystem.fromEpsgId(int(epsg))
+            if crs_cand.isValid():
+                self.dock.detected_crs = crs_cand
+        self.dock.map_panel.apply_detected_crs()
+
         kml_txt = self.dock.input_panel.kml_path_edit.text().strip()
+        pos_txt = self.dock.input_panel.positions_path_edit.text().strip()
         eff_kml = Path(kml_txt) if (kml_txt and Path(kml_txt).is_file()) else None
         eff_surface = (
             surface_mode
             if (isinstance(surface_mode, str) and surface_mode)
             else self.selected_surface_mode()
         )
-        target_field = self.symbology_combo.currentText().strip() or "confidence_score"
+        target_field = (
+            self.symbology_combo.currentText().strip()
+            or _pick_preferred_pollutant_field(self.dock.merge_result.numeric_fields)
+        )
 
         if self.dock.map_panel.auto_add_basemap_check.isChecked():
             self.dock.map_panel.add_or_activate_basemap()
@@ -302,7 +515,19 @@ class LayersTab(QWidget):
             surface_mode=eff_surface,
             target_field=target_field,
             cell_size_m=float(self.cell_size_spin.value()),
+            show_uncertainty=bool(self.show_uncertainty_check.isChecked()),
         )
+        # When primary positions CSV/GPX is already loaded, keep duplicate auxiliary KML
+        # unchecked by default in the Layer Tree so orange markers don't clutter the map
+        if (
+            pos_txt
+            and bundle.kml_layer is not None
+            and is_layer_alive(bundle.kml_layer, project)
+        ):
+            kml_node = project.layerTreeRoot().findLayer(bundle.kml_layer.id())
+            if kml_node is not None:
+                kml_node.setItemVisibilityChecked(False)
+
         self.dock.layer_bundle = bundle
         self.dock.merged_layer = bundle.points_layer
         self.dock.route_layer = bundle.routes_layer
@@ -318,20 +543,29 @@ class LayersTab(QWidget):
             use_who_bands=bool(self.who_bands_check.isChecked()),
         )
 
-        if (
-            self.dock.map_panel.set_project_crs_check.isChecked()
-            and self.dock.detected_crs is not None
-            and self.dock.detected_crs.isValid()
-        ):
-            project.setCrs(self.dock.detected_crs)
-
+        # Re-assert detected CRS AFTER layer insertion + 0ms event-loop guard
+        self.dock.map_panel.apply_detected_crs()
         self.apply_symbology_button.setEnabled(self.dock.merged_layer is not None)
         self._zoom_canvas_to_layer(bundle.points_layer)
 
+        pts_ref = bundle.points_layer
+        t_guard = QTimer(self)
+        t_guard.setSingleShot(True)
+
+        def _deferred_crs_and_zoom() -> None:
+            if sip.isdeleted(self) or sip.isdeleted(self.dock):
+                return
+            if self.dock.map_panel.apply_detected_crs():
+                self._zoom_canvas_to_layer(pts_ref)
+
+        t_guard.timeout.connect(_deferred_crs_and_zoom)
+        self.dock._owned_timers.append(t_guard)
+        t_guard.start(0)
+
         live_names = [lyr.name() for lyr in bundle.all_layers()]
+        self._refresh_status_card(bundle, target_field=target_field)
         self.layers_log_text.appendPlainText(
-            f"Built '{bundle.group_name}' ({len(live_names)} layers: {', '.join(live_names)}) "
-            f"styled by '{target_field}'."
+            f"Added {len(live_names)} layers styled by '{target_field}'."
         )
         return bundle
 
@@ -382,9 +616,9 @@ class LayersTab(QWidget):
             classes=classes,
             use_who_bands=who_bands,
         )
+        self._refresh_status_card(bundle, target_field=target_field)
         self.layers_log_text.appendPlainText(
-            f"Applied symbology: field='{target_field}', ramp='{ramp_name}', "
-            f"mode='{classification}', classes={classes}, WHO={who_bands}."
+            f"Updated style: '{target_field}' ({ramp_name}, {classification}, {classes} classes)."
         )
         return True
 
@@ -421,7 +655,7 @@ class LayersTab(QWidget):
         bundle = self.build_layers_bundle(gpkg_path=checked)
         if bundle is None:
             return None
-        self.layers_log_text.appendPlainText(f"Exported GeoPackage: {checked}")
+        self.layers_log_text.appendPlainText(f"Saved GeoPackage: {checked.name}")
         return checked
 
     def restore_settings(self, s: object, p: str) -> None:
@@ -442,7 +676,10 @@ class LayersTab(QWidget):
             )
         )
         self.set_surface_mode(
-            safe_qsettings_str(s.value(f"{p}/surface_mode", "hex_grid"), "hex_grid")  # type: ignore[attr-defined]
+            safe_qsettings_str(s.value(f"{p}/surface_mode", "dwell_hubs"), "dwell_hubs")  # type: ignore[attr-defined]
+        )
+        self.show_uncertainty_check.setChecked(
+            safe_qsettings_bool(s.value(f"{p}/show_uncertainty", False), False)  # type: ignore[attr-defined]
         )
         self.who_bands_check.setChecked(
             safe_qsettings_bool(s.value(f"{p}/use_who_bands", False), False)  # type: ignore[attr-defined]
@@ -455,6 +692,7 @@ class LayersTab(QWidget):
         sv(f"{p}/classification_method", self.classification_combo.currentText())
         sv(f"{p}/class_count", int(self.class_count_spin.value()))
         sv(f"{p}/surface_mode", self.selected_surface_mode())
+        sv(f"{p}/show_uncertainty", self.show_uncertainty_check.isChecked())
         sv(f"{p}/use_who_bands", self.who_bands_check.isChecked())
 
     def connect_settings_signals(self, callback: object) -> None:
@@ -463,4 +701,5 @@ class LayersTab(QWidget):
         self.classification_combo.currentIndexChanged.connect(callback)  # type: ignore[arg-type]
         self.surface_mode_combo.currentIndexChanged.connect(callback)  # type: ignore[arg-type]
         self.class_count_spin.valueChanged.connect(callback)  # type: ignore[arg-type]
+        self.show_uncertainty_check.toggled.connect(callback)  # type: ignore[arg-type]
         self.who_bands_check.toggled.connect(callback)  # type: ignore[arg-type]

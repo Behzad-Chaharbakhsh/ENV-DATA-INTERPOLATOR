@@ -966,32 +966,39 @@ def _draw_mpl_header_and_footer(
         )
         text_x = 0.072
 
+    fig_w = float(fig.get_figwidth()) if hasattr(fig, "get_figwidth") else 10.5
+    max_title_chars = max(48, int(fig_w * 7.2))
+    max_sub_chars = max(56, int(fig_w * 8.6))
     clean_title = _clean_chart_label(title)
-    clean_sub = _clean_chart_label(subtitle)
+    if len(clean_title) > max_title_chars:
+        clean_title = clean_title[: max_title_chars - 1].rstrip() + "…"
+    full_sub = f"Environmental Data Interpolator by BCH  |  {_clean_chart_label(subtitle)}"
+    if len(full_sub) > max_sub_chars:
+        full_sub = full_sub[: max_sub_chars - 1].rstrip() + "…"
     hdr_ax.text(
         text_x,
         0.67,
         clean_title,
         ha="left",
         va="center",
-        fontsize=11.0,
+        fontsize=10.4,
         fontweight="bold",
         color=theme_obj.header_text_color,
     )
     hdr_ax.text(
         text_x,
         0.28,
-        f"Environmental Data Interpolator by BCH  |  {clean_sub}",
+        full_sub,
         ha="left",
         va="center",
-        fontsize=8.2,
+        fontsize=7.9,
         color="#e2e8f0",
     )
 
     wm_clean = _clean_chart_label(watermark_text).strip() if isinstance(watermark_text, str) else ""
     if not wm_clean:
-        return 0.09, 0.84
-    ftr_ax = fig.add_axes([0.025, 0.015, 0.95, 0.052])
+        return 0.108, 0.845
+    ftr_ax = fig.add_axes([0.025, 0.014, 0.95, 0.048])
     ftr_ax.set_xlim(0.0, 1.0)
     ftr_ax.set_ylim(0.0, 1.0)
     ftr_ax.axis("off")
@@ -1012,7 +1019,7 @@ def _draw_mpl_header_and_footer(
         wm_clean,
         ha="left",
         va="center",
-        fontsize=8.5,
+        fontsize=8.1,
         fontweight="bold",
         color=theme_obj.footer_text_color,
     )
@@ -1024,10 +1031,10 @@ def _draw_mpl_header_and_footer(
             right_note,
             ha="right",
             va="center",
-            fontsize=7.8,
+            fontsize=7.5,
             color=theme_obj.muted_text_color,
         )
-    return 0.115, 0.84
+    return 0.142, 0.845
 
 
 def _mpl_empty_notice(fig: "Figure", y_bot: float, y_top: float, theme_obj: ChartTheme, msg: str) -> None:
@@ -1266,7 +1273,7 @@ def _mpl_kinematics(
         _mpl_empty_notice(fig, y_bot, y_top, theme_obj, "No kinematic trajectory records available")
         return
 
-    ax = fig.add_axes([0.075, y_bot + 0.06 * (y_top - y_bot), 0.84, 0.90 * (y_top - y_bot)])
+    ax = fig.add_axes([0.080, y_bot + 0.10 * (y_top - y_bot), 0.825, 0.85 * (y_top - y_bot)])
     _style_mpl_axes(ax, theme_obj)
 
     all_ts = [float(r.timestamp) for r in recs] + [s[0] for s in spikes]
@@ -1611,9 +1618,9 @@ def _mpl_multi_pollutant(
         return
 
     total_h = y_top - y_bot
-    b_bot = y_bot + 0.06 * total_h
-    b_h = 0.39 * total_h
-    ax_top = fig.add_axes([0.075, y_bot + 0.54 * total_h, 0.885, 0.42 * total_h])
+    b_bot = y_bot + 0.10 * total_h
+    b_h = 0.36 * total_h
+    ax_top = fig.add_axes([0.075, y_bot + 0.55 * total_h, 0.885, 0.41 * total_h])
     ax_corr = fig.add_axes([0.075, b_bot, 0.340, b_h])
     ax_who = fig.add_axes([0.585, b_bot, 0.375, b_h])
     _style_mpl_axes(ax_top, theme_obj)

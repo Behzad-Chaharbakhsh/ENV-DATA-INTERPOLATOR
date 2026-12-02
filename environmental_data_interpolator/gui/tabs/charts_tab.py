@@ -7,17 +7,17 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional, Sequence
 
+from qgis.PyQt.QtCore import QEvent
 from qgis.PyQt.QtWidgets import (
     QCheckBox,
     QComboBox,
     QFileDialog,
     QFormLayout,
-    QFrame,
     QGroupBox,
     QHBoxLayout,
+    QLabel,
     QLineEdit,
     QPushButton,
-    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
@@ -25,19 +25,53 @@ from qgis.PyQt.QtWidgets import (
 from ...analytics.charts import CHART_THEMES, ChartEngine
 from ...analytics.html_report import generate_html_report
 from ...core.tasks import guard_gui_export_path, safe_qsettings_bool, safe_qsettings_str
+from ..widgets.branding import make_width_clamped_scroll, resolve_panel_theme
 from ..widgets.chart_canvas import ChartCanvasWidget
 
 if TYPE_CHECKING:
     from ..dock_widget import EnvDataInterpolatorDock
 
 CHART_KIND_ITEMS: tuple[tuple[str, str], ...] = (
-    ("Gap-Aware Pollutant Time Series", "timeseries"),
-    ("Positional Uncertainty & GNSS Gaps", "uncertainty_gaps"),
-    ("Speed & Movement Mode Kinematics", "kinematics"),
-    ("Spatial Regime Distribution", "regime_distribution"),
-    ("Cross-Validation Holdout Benchmark", "cv_benchmark"),
-    ("Multi-Pollutant Normalized Summary", "multi_pollutant"),
+    ("1. Pollutant Time Series & Stays", "timeseries"),
+    ("2. Exposure by Regime (Stay vs. Street)", "regime_distribution"),
+    ("3. Multi-Pollutant Overview", "multi_pollutant"),
+    ("4. Movement Speed & GPS Outliers", "kinematics"),
+    ("5. GPS Uncertainty & Signal Gaps", "uncertainty_gaps"),
+    ("6. Cross-Validation Accuracy Benchmark", "cv_benchmark"),
 )
+
+_SINGLE_POLLUTANT_KINDS: frozenset[str] = frozenset({"timeseries", "regime_distribution"})
+
+_CHART_HINTS: dict[str, str] = {
+    "timeseries": (
+        "Shows your selected pollutant over time, highlighting stationary stays and GPS dropouts."
+    ),
+    "regime_distribution": (
+        "Compares pollutant exposure across Direct GPS Matches, Stationary Stays, and Street Routes."
+    ),
+    "multi_pollutant": (
+        "Compares all detected pollutants normalized together, plus correlations and WHO 24-h limits."
+    ),
+    "kinematics": (
+        "Shows movement speed (m/s & km/h), travel mode bands, and filtered GPS outlier spikes."
+    ),
+    "uncertainty_gaps": (
+        "Shows 95% positional uncertainty (meters), phone GPS gap intervals, and confidence scores."
+    ),
+    "cv_benchmark": (
+        "Compares spatial error across methods (click 'Run Cross-Validation' in Merge tab first)."
+    ),
+}
+
+
+def _pick_preferred_chart_field(numeric_fields: Sequence[str]) -> str:
+    for col in numeric_fields:
+        low = col.lower()
+        if "aqi" not in low and any(
+            k in low for k in ("pm 2.5", "pm2.5", "no2", "pm 10", "pm10", "voc", "pm 1")
+        ):
+            return col
+    return numeric_fields[0] if numeric_fields else ""
 
 
 class ChartsTab(QWidget):
@@ -50,73 +84,81 @@ class ChartsTab(QWidget):
     ) -> None:
         super().__init__(parent)
         self.dock = dock
+        self._user_selected_chart_field: bool = False
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
 
-        scroll = QScrollArea(self)
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        content = QWidget(scroll)
+        content = QWidget(self)
         layout = QVBoxLayout(content)
         layout.setContentsMargins(10, 10, 10, 10)
-        layout.setSpacing(10)
+        layout.setSpacing(8)
 
-        cfg_group = QGroupBox("Diagnostic Chart Configuration", content)
+        # 1. Clean Top Selector Card
+        cfg_group = QGroupBox("1. Select Diagnostic Chart && Pollutant", content)
         form = QFormLayout(cfg_group)
-        form.setSpacing(7)
+        form.setSpacing(6)
 
         self.chart_kind_combo = QComboBox(cfg_group)
         for label, code in CHART_KIND_ITEMS:
             self.chart_kind_combo.addItem(label, code)
 
         self.chart_field_combo = QComboBox(cfg_group)
+        self.chart_field_combo.activated.connect(self._on_user_chart_field_selected)
+
+        theme_row = QHBoxLayout()
         self.chart_style_combo = QComboBox(cfg_group)
         self.chart_style_combo.addItems(list(CHART_THEMES))
         self.chart_style_combo.setCurrentText("Scientific")
+        self.refresh_chart_button = QPushButton("Refresh", cfg_group)
+        self.refresh_chart_button.setToolTip("Re-render the active diagnostic chart.")
+        self.refresh_chart_button.clicked.connect(lambda _checked=False: self.refresh_chart())
+        theme_row.addWidget(self.chart_style_combo, 1)
+        theme_row.addWidget(self.refresh_chart_button, 0)
 
-        form.addRow("Chart Kind:", self.chart_kind_combo)
-        form.addRow("Pollutant / Field:", self.chart_field_combo)
-        form.addRow("Visual Theme:", self.chart_style_combo)
+        self.chart_description_label = QLabel(cfg_group)
+        self.chart_description_label.setWordWrap(True)
+
+        form.addRow("Chart Type:", self.chart_kind_combo)
+        form.addRow("Pollutant:", self.chart_field_combo)
+        form.addRow("Visual Theme:", theme_row)
+        form.addRow("", self.chart_description_label)
         layout.addWidget(cfg_group)
 
-        wm_group = QGroupBox("Attribution Footer && Branding", content)
-        wm_form = QFormLayout(wm_group)
-        self.chart_watermark_check = QCheckBox("Include attribution watermark", wm_group)
-        self.chart_watermark_check.setChecked(True)
-        self.chart_watermark_text_edit = QLineEdit("Behzad Chaharbakhsh", wm_group)
-        self.chart_watermark_plume_check = QCheckBox(
-            "Include BCH emblem && Flow 2 sensor note", wm_group
-        )
-        self.chart_watermark_plume_check.setChecked(True)
-        wm_form.addRow("", self.chart_watermark_check)
-        wm_form.addRow("Watermark Text:", self.chart_watermark_text_edit)
-        wm_form.addRow("", self.chart_watermark_plume_check)
-        layout.addWidget(wm_group)
-
+        # 2. Eye-Level Interactive Chart Preview
         self.chart_view = ChartCanvasWidget(content)
         layout.addWidget(self.chart_view, 1)
 
-        exp_group = QGroupBox("Chart && Standalone HTML5 Report Exports", content)
+        # 3. Compact Export & Attribution Footer Card
+        exp_group = QGroupBox("2. Export Charts, Report && Attribution", content)
         exp_layout = QVBoxLayout(exp_group)
+        exp_layout.setSpacing(6)
+
+        wm_row = QHBoxLayout()
+        self.chart_watermark_check = QCheckBox("Footer:", exp_group)
+        self.chart_watermark_check.setChecked(True)
+        self.chart_watermark_text_edit = QLineEdit("Behzad Chaharbakhsh", exp_group)
+        self.chart_watermark_plume_check = QCheckBox("BCH && Flow 2 badge", exp_group)
+        self.chart_watermark_plume_check.setChecked(True)
+        wm_row.addWidget(self.chart_watermark_check, 0)
+        wm_row.addWidget(self.chart_watermark_text_edit, 1)
+        wm_row.addWidget(self.chart_watermark_plume_check, 0)
+        exp_layout.addLayout(wm_row)
 
         row1 = QHBoxLayout()
-        self.refresh_chart_button = QPushButton("Refresh Chart", exp_group)
-        self.export_chart_button = QPushButton("Export Chart PNG", exp_group)
-        self.export_chart_svg_button = QPushButton("Export Chart SVG", exp_group)
-        self.export_chart_pdf_button = QPushButton("Export Chart PDF", exp_group)
-        self.refresh_chart_button.clicked.connect(lambda _checked=False: self.refresh_chart())
+        self.export_chart_button = QPushButton("Export PNG", exp_group)
+        self.export_chart_svg_button = QPushButton("Export SVG", exp_group)
+        self.export_chart_pdf_button = QPushButton("Export PDF", exp_group)
         self.export_chart_button.clicked.connect(self.export_chart_png)
         self.export_chart_svg_button.clicked.connect(self.export_chart_svg)
         self.export_chart_pdf_button.clicked.connect(self.export_chart_pdf)
-        row1.addWidget(self.refresh_chart_button)
         row1.addWidget(self.export_chart_button)
         row1.addWidget(self.export_chart_svg_button)
         row1.addWidget(self.export_chart_pdf_button)
         exp_layout.addLayout(row1)
 
         row2 = QHBoxLayout()
-        self.export_all_charts_button = QPushButton("Export All Charts ZIP", exp_group)
+        self.export_all_charts_button = QPushButton("Export All Charts (.zip)", exp_group)
         self.export_html_report_button = QPushButton("Export HTML5 Report", exp_group)
         self.export_all_charts_button.clicked.connect(self.export_all_charts_zip)
         self.export_html_report_button.clicked.connect(self.export_html_report)
@@ -125,8 +167,7 @@ class ChartsTab(QWidget):
         exp_layout.addLayout(row2)
 
         layout.addWidget(exp_group)
-        scroll.setWidget(content)
-        outer.addWidget(scroll)
+        outer.addWidget(make_width_clamped_scroll(content, self))
 
         self.chart_kind_combo.currentIndexChanged.connect(
             lambda _idx=0: self._on_chart_control_changed()
@@ -137,8 +178,40 @@ class ChartsTab(QWidget):
         self.chart_style_combo.currentIndexChanged.connect(
             lambda _idx=0: self._on_chart_control_changed()
         )
+        self._sync_chart_kind_ui()
+
+    def _on_user_chart_field_selected(self, _idx: int = 0) -> None:
+        self._user_selected_chart_field = True
+
+    def _sync_chart_kind_ui(self) -> None:
+        kind = self.selected_chart_kind()
+        uses_field = kind in _SINGLE_POLLUTANT_KINDS
+        self.chart_field_combo.setEnabled(uses_field)
+        self.chart_field_combo.setToolTip(
+            "Select which environmental pollutant to plot."
+            if uses_field
+            else (
+                "Disabled for this chart because it summarizes trajectory kinematics, "
+                "uncertainty, or all pollutants together."
+            )
+        )
+        win_t = resolve_panel_theme(self, use_base_role=False)
+        desc = _CHART_HINTS.get(kind, "")
+        self.chart_description_label.setText(
+            f"<small style='color:{win_t['hint_fg']};'>{desc}</small>"
+        )
+
+    def changeEvent(self, event: Optional[QEvent]) -> None:  # noqa: N802
+        """Update helper description contrast when QGIS UI theme changes."""
+        super().changeEvent(event)
+        if event is not None and event.type() in (
+            QEvent.Type.PaletteChange,
+            QEvent.Type.StyleChange,
+        ):
+            self._sync_chart_kind_ui()
 
     def _on_chart_control_changed(self) -> None:
+        self._sync_chart_kind_ui()
         if self.dock._restoring_settings:
             return
         self.dock._save_settings()
@@ -156,20 +229,25 @@ class ChartsTab(QWidget):
         idx = self.chart_kind_combo.findData(norm)
         if idx >= 0:
             self.chart_kind_combo.setCurrentIndex(idx)
+            self._sync_chart_kind_ui()
             return
         t_idx = self.chart_kind_combo.findText(norm)
         if t_idx >= 0:
             self.chart_kind_combo.setCurrentIndex(t_idx)
+            self._sync_chart_kind_ui()
 
     def populate_chart_fields(self, numeric_fields: Sequence[str]) -> None:
-        """Populate numeric sensor field selector preserving current selection when possible."""
+        """Populate numeric sensor field selector preferring primary pollutant on initial load."""
         prev = self.chart_field_combo.currentText().strip()
         self.chart_field_combo.blockSignals(True)
         self.chart_field_combo.clear()
         if numeric_fields:
             self.chart_field_combo.addItems(list(numeric_fields))
-            if prev and prev in numeric_fields:
+            preferred = _pick_preferred_chart_field(numeric_fields)
+            if self._user_selected_chart_field and prev and prev in numeric_fields:
                 self.chart_field_combo.setCurrentText(prev)
+            elif preferred in numeric_fields:
+                self.chart_field_combo.setCurrentText(preferred)
         self.chart_field_combo.blockSignals(False)
 
     def effective_watermark_text(self) -> str:
@@ -183,6 +261,7 @@ class ChartsTab(QWidget):
 
     def refresh_chart(self) -> None:
         """Render active chart into embedded ChartCanvasWidget."""
+        self._sync_chart_kind_ui()
         if self.dock.merge_result is None or not self.dock.merge_result.records:
             self.chart_view.clear_chart()
             return

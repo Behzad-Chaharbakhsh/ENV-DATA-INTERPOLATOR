@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
+from dataclasses import replace
 import inspect
 import math
 from typing import Callable, Optional, Sequence
@@ -15,10 +16,11 @@ from qgis.core import QgsFeedback, QgsVectorLayer
 from .filters import (
     DwellCluster,
     classify_measure_record,
-    classify_transit_speed,
     compute_local_anchor_modes,
     detect_stay_points,
     filter_multipath_outliers,
+    is_dwell_interval,
+    is_transit_interval,
     segment_sessions,
 )
 from .geodesy import (
@@ -51,11 +53,13 @@ from .models import (
     PositionRecord,
     TrajectorySegment,
 )
+from .osm_fetcher import OverpassStreetFetcher
 from .routing import LocalNetworkMatcher, OsrmNetworkMatcher, ParameterizedRoute, TransitRunInput
 
 VALID_INTERPOLATION_METHODS: frozenset[str] = frozenset(
     {
         "auto_hybrid",
+        "auto_osm_network",
         "offline_hmm_network",
         "online_osrm_network",
         "turn_damped_pchip",
@@ -64,6 +68,44 @@ VALID_INTERPOLATION_METHODS: frozenset[str] = frozenset(
         "linear_baseline",
     }
 )
+
+
+def infer_smart_engine_options(
+    measures: Sequence[MeasureRecord],
+    positions: Sequence[PositionRecord],
+    all_en: np.ndarray,
+    options: EngineOptions,
+) -> EngineOptions:
+    """Adapt engine thresholds to empirical sensor cadence, GNSS accuracy, and sparse app gaps."""
+    m_ts = np.fromiter((float(m.timestamp) for m in measures), dtype=np.float64, count=len(measures))
+    if len(m_ts) >= 2:
+        m_diffs = np.diff(np.sort(m_ts))
+        pos_m_diffs = m_diffs[m_diffs > 0.5]
+        med_m_dt = float(np.median(pos_m_diffs)) if len(pos_m_diffs) > 0 else 60.0
+    else:
+        med_m_dt = 60.0
+
+    exact_s = max(float(options.exact_match_seconds), min(20.0, max(6.0, round(0.25 * med_m_dt, 1))))
+
+    accs = np.fromiter((float(p.accuracy_m) for p in positions), dtype=np.float64, count=len(positions))
+    med_acc = float(np.median(accs)) if len(accs) > 0 else 8.0
+    step_floor = 32.0
+    if len(all_en) >= 3:
+        steps = np.hypot(np.diff(all_en[:, 0]), np.diff(all_en[:, 1]))
+        short_steps = steps[(steps >= 5.0) & (steps <= 55.0)]
+        if len(short_steps) >= 5:
+            step_floor = max(32.0, min(46.0, float(np.percentile(short_steps, 40.0)) * 1.15))
+    dwell_rad = round(max(float(options.dwell_radius_m), min(52.0, max(step_floor, 2.5 * med_acc))), 1)
+
+    return replace(
+        options,
+        exact_match_seconds=exact_s,
+        dwell_radius_m=dwell_rad,
+        max_dwell_gap_seconds=max(float(options.max_dwell_gap_seconds), 7200.0),
+        max_interpolation_gap_seconds=max(float(options.max_interpolation_gap_seconds), 10800.0),
+        extended_dwell_max_gap_seconds=max(float(options.extended_dwell_max_gap_seconds), 172800.0),
+        extended_dwell_radius_m=max(float(options.extended_dwell_radius_m), max(85.0, 2.0 * dwell_rad)),
+    )
 
 
 def _invoke_progress_callback(
@@ -271,6 +313,15 @@ class MergeEngine:
         pos_lons = np.fromiter((p.longitude for p in fused_positions), dtype=np.float64, count=len(fused_positions))
         all_en = projector.to_metric_many(pos_lats, pos_lons)
 
+        if bool(getattr(options, "smart_autopilot", False)):
+            options = infer_smart_engine_options(sanitized_measures, fused_positions, all_en, options)
+            messages.append(
+                f"Smart AutoPilot: adapted dwell_radius={options.dwell_radius_m:.1f} m, "
+                f"extended stationary hold <={options.extended_dwell_max_gap_seconds / 3600.0:.0f} h "
+                f"(<={options.extended_dwell_radius_m:.0f} m), "
+                f"transit gap <={options.max_interpolation_gap_seconds / 60.0:.0f} min."
+            )
+
         if not _notify("Filtering GNSS multipath spikes...", 18):
             return self._empty_canceled_result(
                 field_order,
@@ -355,13 +406,10 @@ class MergeEngine:
             dt_k = float(clean_ts[k + 1] - clean_ts[k])
             d_k = float(np.hypot(*(clean_en[k + 1] - clean_en[k])))
             same_cl = bool(cluster_ids[k] > 0 and cluster_ids[k] == cluster_ids[k + 1])
-            is_dwell = (
-                same_cl or (d_k <= float(options.dwell_radius_m) and dt_k >= float(options.dwell_min_seconds))
-            ) and dt_k <= float(options.max_dwell_gap_seconds)
-            if is_dwell:
+            if is_dwell_interval(d_k, dt_k, same_cl, options):
                 continue
-            t_mode = classify_transit_speed(d_k / max(dt_k, 1e-6))
-            if dt_k <= float(options.max_interpolation_gap_seconds) and t_mode != "unknown":
+            ok_tr, t_mode = is_transit_interval(d_k, dt_k, options)
+            if ok_tr:
                 transit_interval_modes[k] = t_mode
 
         network_routes: dict[int, ParameterizedRoute] = {}
@@ -380,12 +428,41 @@ class MergeEngine:
                 messages=messages,
             )
 
-        want_local = (method_opt == "offline_hmm_network") or (
-            method_opt == "auto_hybrid" and road_layer is not None
+        eff_road_layer = road_layer
+        want_auto_osm = (
+            eff_road_layer is None
+            and bool(transit_interval_modes)
+            and (
+                method_opt == "auto_osm_network"
+                or (
+                    method_opt in {"auto_hybrid", "offline_hmm_network"}
+                    and bool(getattr(options, "auto_fetch_osm_streets", False))
+                )
+            )
         )
-        want_osrm = (not want_local) and (
+        if want_auto_osm:
+            _notify("Downloading / loading OpenStreetMap street network...", 52)
+            osm_lyr, osm_msg = OverpassStreetFetcher.fetch_road_layer(
+                positions=clean_positions,
+                projector=projector,
+                transit_leg_indices=sorted(transit_interval_modes.keys()),
+                overpass_url=str(getattr(options, "overpass_url", "") or ""),
+                feedback=feedback,
+            )
+            messages.append(osm_msg)
+            if osm_lyr is not None:
+                eff_road_layer = osm_lyr
+
+        want_local = (method_opt in {"offline_hmm_network", "auto_osm_network"}) or (
+            method_opt == "auto_hybrid" and eff_road_layer is not None
+        )
+        want_osrm = (not want_local or eff_road_layer is None) and (
             method_opt == "online_osrm_network"
-            or (method_opt == "auto_hybrid" and bool(options.prefer_network) and bool(options.osrm_base_url.strip()))
+            or (
+                method_opt in {"auto_hybrid", "auto_osm_network"}
+                and bool(options.prefer_network)
+                and bool(options.osrm_base_url.strip())
+            )
         )
 
         transit_runs, run_interval_indices = self._build_transit_runs(
@@ -395,40 +472,40 @@ class MergeEngine:
             transit_interval_modes=transit_interval_modes,
         )
 
-        if want_local:
-            if road_layer is None:
+        if want_local and eff_road_layer is not None:
+            bounds = (
+                (
+                    float(np.min(clean_en[:, 0])),
+                    float(np.min(clean_en[:, 1])),
+                    float(np.max(clean_en[:, 0])),
+                    float(np.max(clean_en[:, 1])),
+                )
+                if m_clean > 0
+                else None
+            )
+            local_matcher = LocalNetworkMatcher(
+                road_layer=eff_road_layer,
+                projector=projector,
+                trajectory_bounds_metric=bounds,
+                max_snap_distance_m=float(options.max_snap_distance_m),
+            )
+            if not local_matcher.is_ready:
                 messages.append(
-                    "offline_hmm_network requested without road_layer; falling back to free-space interpolation."
+                    "Supplied road_layer is empty or invalid; falling back to free-space interpolation."
                 )
-            else:
-                bounds = (
-                    (
-                        float(np.min(clean_en[:, 0])),
-                        float(np.min(clean_en[:, 1])),
-                        float(np.max(clean_en[:, 0])),
-                        float(np.max(clean_en[:, 1])),
-                    )
-                    if m_clean > 0
-                    else None
-                )
-                local_matcher = LocalNetworkMatcher(
-                    road_layer=road_layer,
-                    projector=projector,
-                    trajectory_bounds_metric=bounds,
-                    max_snap_distance_m=float(options.max_snap_distance_m),
-                )
-                if not local_matcher.is_ready:
-                    messages.append(
-                        "Supplied road_layer is empty or invalid; falling back to free-space interpolation."
-                    )
-                elif transit_runs:
-                    matched_by_run = local_matcher.match_runs(transit_runs, feedback=feedback)
-                    for r_id, leg_list in matched_by_run.items():
-                        k_indices = run_interval_indices[r_id]
-                        for leg_i, route_obj in enumerate(leg_list):
-                            if route_obj is not None:
-                                network_routes[k_indices[leg_i]] = route_obj
-        elif want_osrm:
+            elif transit_runs:
+                matched_by_run = local_matcher.match_runs(transit_runs, feedback=feedback)
+                for r_id, leg_list in matched_by_run.items():
+                    k_indices = run_interval_indices[r_id]
+                    for leg_i, route_obj in enumerate(leg_list):
+                        if route_obj is not None:
+                            network_routes[k_indices[leg_i]] = route_obj
+        elif want_local and eff_road_layer is None and not want_auto_osm and not want_osrm:
+            messages.append(
+                "offline_hmm_network requested without road_layer; falling back to free-space interpolation."
+            )
+
+        if not network_routes and want_osrm:
             if not options.osrm_base_url.strip():
                 messages.append(
                     "online_osrm_network requested with empty osrm_base_url; falling back to free-space interpolation."
@@ -791,6 +868,11 @@ class MergeEngine:
                 sigma_dwell_m=sig_dw,
             )
             sig_a, sig_c, r95, conf = scale_uncertainty_to_95(sig_p0, sig_c0, q95_m, stp_cap)
+            dwell_notes = (
+                "extended_stationary_dwell"
+                if (not notes and (cls.gap_seconds or 0.0) > 3600.0)
+                else notes
+            )
             return MergedRecord(
                 source_row=meas.source_row,
                 timestamp=t_val,
@@ -812,7 +894,7 @@ class MergeEngine:
                 anchor_distance_m=cls.anchor_distance_m,
                 session_id=cls.session_id,
                 dwell_cluster_id=cls_cid,
-                notes=notes,
+                notes=dwell_notes,
             )
 
         if regime == "transit_interpolated":
