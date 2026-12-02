@@ -687,7 +687,7 @@ def test_validator_blocks_importfrom_submodule_and_qtwidgets_qaction_bypasses(
         (
             PKG_ROOT / "README.md",
             (
-                "Version 1.0.0",
+                "Version 1.1.0",
                 "env_data_interpolator:reconstruct_trajectory",
                 "Citation is a request and is not an additional condition of the GNU GPL.",
                 "GPL-3.0-or-later",

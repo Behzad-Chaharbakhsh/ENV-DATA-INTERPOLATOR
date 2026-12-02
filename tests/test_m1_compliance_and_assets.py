@@ -207,7 +207,7 @@ def _m1_owned_package_items() -> list[Path]:
 
 def test_zero_bandit_74_rule_violations_in_plugin_package() -> None:
     py_files = _m1_owned_python_files()
-    assert len(py_files) == 10
+    assert len(py_files) == 11
     all_violations: list[str] = []
     for pf in py_files:
         all_violations.extend(_scan_python_file_bandit_74_rules(pf))
@@ -217,7 +217,7 @@ def test_zero_bandit_74_rule_violations_in_plugin_package() -> None:
 def test_zero_flake8_issues_across_package_and_m1_tests() -> None:
     m1_py_files = [str(p) for p in _m1_owned_python_files()]
     m1_test_files = [str(p) for p in sorted(TESTS_DIR.glob("test_m1_*.py"))]
-    assert len(m1_py_files) == 10
+    assert len(m1_py_files) == 11
     assert len(m1_test_files) >= 6
     proc = subprocess.run(
         [sys.executable, "-B", "-m", "flake8", "--max-line-length=120", *m1_py_files, *m1_test_files],
@@ -248,7 +248,7 @@ def test_metadata_assets_licensing_permissions_and_untouched_legacy_baseline() -
     assert sec["name"] == "Environmental Data Interpolator by BCH"
     assert sec["qgisMinimumVersion"] == "3.28"
     assert sec["qgisMaximumVersion"] == "3.99"
-    assert sec["version"] == "1.0.0"
+    assert sec["version"] == "1.1.0"
     assert sec["experimental"] == "False"
     assert sec["deprecated"] == "False"
     assert sec["hasProcessingProvider"] == "True"
@@ -285,7 +285,7 @@ def test_metadata_assets_licensing_permissions_and_untouched_legacy_baseline() -
 
     # 5. M1-owned file permission & bytecode hygiene (0644 on regular files, 0755 on directories)
     m1_items = _m1_owned_package_items()
-    assert sum(1 for p in m1_items if p.is_file()) == 21
+    assert sum(1 for p in m1_items if p.is_file()) == 22
     for item in m1_items:
         assert "__pycache__" not in item.parts and item.suffix != ".pyc", f"Bytecode artifact found: {item}"
         mode = stat.S_IMODE(item.stat().st_mode)

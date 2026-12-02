@@ -61,7 +61,11 @@ from .compat import (
     is_project_alive,
     make_qgs_field,
 )
-from .symbology import apply_publication_symbology, pick_default_target_field
+from .symbology import (
+    apply_publication_symbology,
+    pick_default_target_field,
+    summarize_stationary_hubs,
+)
 
 MAX_KMZ_MEMBERS = 256
 MAX_KMZ_UNCOMPRESSED_BYTES = 64 * 1024 * 1024
@@ -105,6 +109,8 @@ def _normalize_surface_mode(surface_mode: str) -> str:
         return "hex_grid"
     if tok in {"corridor_ribbon", "corridor", "ribbon", "street_corridor"}:
         return "corridor_ribbon"
+    if tok in {"dwell_hubs", "stationary_hubs", "hub_rings", "stationary_dwell_hubs"}:
+        return "dwell_hubs"
     if tok in {
         "extruded_25d",
         "columns_25d",
@@ -907,6 +913,66 @@ def _build_surface_layer(
                 )
                 cell_entries.append((geoms, stats))
 
+    elif norm_surface_mode == "dwell_hubs":
+        hubs = summarize_stationary_hubs(result, active_field, merge_radius_m=max(35.0, step_m), min_records=5)
+        rec_by_row = {int(r.source_row): r for r in resolved_records}
+        covered_rows: set[int] = set()
+        major_hub_en: list[tuple[float, float]] = []
+
+        for h in hubs:
+            h_recs = [rec_by_row[sr] for sr in h.member_source_rows if sr in rec_by_row]
+            if not h_recs:
+                continue
+            covered_rows.update(h.member_source_rows)
+            he, hn = projector.forward_many([h.latitude], [h.longitude])
+            hx, hy = float(he[0]), float(hn[0])
+            if h.record_count >= 25 and h.duration_seconds >= 1800.0:
+                major_hub_en.append((hx, hy))
+            rad_m = min(
+                max(14.0, 1.9 * step_m),
+                max(12.0, 0.38 * step_m + 7.5 * math.log10(max(5, h.record_count))),
+            )
+            disk_m = QgsGeometry.fromPointXY(QgsPointXY(hx, hy)).buffer(rad_m, 10)
+            geoms = _metric_geom_to_wgs84_geoms(projector, disk_m)
+            if geoms:
+                stats = _summarize_cell_records(h_recs, active_field, pollutant_surf_cols)
+                cell_entries.append((geoms, stats))
+
+        corridor_buf = max(3.0, 0.22 * step_m)
+        for seg in result.segments:
+            if len(seg.coordinates) < 2:
+                continue
+            seg_lats = [float(c.lat) for c in seg.coordinates]
+            seg_lons = [float(c.lon) for c in seg.coordinates]
+            seg_e, seg_n = projector.forward_many(seg_lats, seg_lons)
+            if seg.length_m < 135.0 and major_hub_en:
+                inside_major = any(
+                    all(math.hypot(float(ex) - hx, float(ny) - hy) <= 90.0 for ex, ny in zip(seg_e, seg_n))
+                    for hx, hy in major_hub_en
+                )
+                if inside_major:
+                    continue
+            line_m = QgsGeometry.fromPolylineXY(
+                [QgsPointXY(float(ex), float(ny)) for ex, ny in zip(seg_e, seg_n)]
+            )
+            buf_m = line_m.buffer(corridor_buf, 6)
+            if buf_m.isNull() or buf_m.isEmpty():
+                continue
+            pad_s = 2.5
+            seg_recs = [
+                r
+                for r in resolved_records
+                if int(r.source_row) not in covered_rows
+                and r.session_id == seg.session_id
+                and (seg.start_timestamp - pad_s) <= r.timestamp <= (seg.end_timestamp + pad_s)
+            ]
+            if not seg_recs:
+                continue
+            geoms = _metric_geom_to_wgs84_geoms(projector, buf_m)
+            if geoms:
+                stats = _summarize_cell_records(seg_recs, active_field, pollutant_surf_cols)
+                cell_entries.append((geoms, stats))
+
     # Compute extrude_height_m across [8.0, 60.0] m
     finite_means = [
         float(st["mean_value"])
@@ -1359,6 +1425,7 @@ def build_trajectory_layers(
     target_field: Optional[str] = None,
     cell_size_m: float = 40.0,
     group_name: str = "Environmental Trajectory",
+    show_uncertainty: bool = False,
 ) -> LayerBundle:
     """Build the 6-layer publication hierarchy in memory or GeoPackage with persisted layer_styles."""
     proj = (
@@ -1470,7 +1537,9 @@ def build_trajectory_layers(
     group = root.insertGroup(0, group_name)
     for lyr in bundle.all_layers():
         proj.addMapLayer(lyr, False)
-        group.addLayer(lyr)
+        node = group.addLayer(lyr)
+        if lyr is bundle.uncertainty_layer and not show_uncertainty and node is not None:
+            node.setItemVisibilityChecked(False)
 
     return bundle
 

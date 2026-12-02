@@ -5,17 +5,16 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-import importlib
 import math
-from typing import Optional
+from typing import Callable, Optional
 
-from qgis.core import Qgis, QgsMessageLog
 from qgis.PyQt.QtCore import QByteArray, QRectF, QSize
 from qgis.PyQt.QtGui import (
     QBrush,
     QColor,
     QFont,
     QImage,
+    QMouseEvent,
     QPainter,
     QPaintEvent,
     QPen,
@@ -39,9 +38,9 @@ from ...cartography.compat import (
     ALIGN_VCENTER,
     FONT_DEMIBOLD,
     IMAGE_ARGB32_PREMULTIPLIED,
-    LOG_TAG,
     PEN_NONE,
     RENDER_ANTIALIASING,
+    RENDER_SMOOTH_PIXMAP,
     RENDER_TEXT_ANTIALIASING,
 )
 from ...core.models import MergeResult, ValidationReport
@@ -50,21 +49,104 @@ MATPLOTLIB_AVAILABLE: bool = ChartEngine.is_matplotlib_available()
 _TEMPORAL_KINDS: frozenset[str] = frozenset({"timeseries", "uncertainty_gaps", "kinematics"})
 
 
-def _load_mpl_canvas_class() -> Optional[type]:
-    """Dynamically resolve FigureCanvasQTAgg when Matplotlib Qt backend is available."""
-    if not MATPLOTLIB_AVAILABLE or not ChartEngine.is_matplotlib_available():
-        return None
-    try:
-        mod = importlib.import_module("matplotlib.backends.backend_qtagg")
-    except (ImportError, ModuleNotFoundError, RuntimeError) as exc:
-        QgsMessageLog.logMessage(
-            f"Matplotlib QtAgg backend unavailable; using vector SVG canvas: {exc}",
-            LOG_TAG,
-            Qgis.MessageLevel.Info,
-        )
-        return None
-    canvas_cls = getattr(mod, "FigureCanvasQTAgg", None)
-    return canvas_cls if isinstance(canvas_cls, type) else None
+class _MplHiDpiPreviewWidget(QWidget):
+    """Aspect-preserving HiDPI Matplotlib preview widget with live data-coordinate hover."""
+
+    def __init__(
+        self,
+        on_hover: Callable[[float, float], None],
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._on_hover = on_hover
+        self._fig: object = None
+        self._image: Optional[QImage] = None
+        self._bg_hex: str = "#f8fafc"
+        self._target_rect: QRectF = QRectF()
+        self.setMouseTracking(True)
+        self.setMinimumSize(QSize(320, 240))
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+    def set_figure_image(self, fig: object, image: QImage, bg_hex: str) -> None:
+        self._fig = fig
+        self._image = image
+        self._bg_hex = bg_hex
+        self.update()
+
+    def clear_figure(self) -> None:
+        self._fig = None
+        self._image = None
+        self._target_rect = QRectF()
+        self.update()
+
+    def paintEvent(self, event: Optional[QPaintEvent]) -> None:  # noqa: N802
+        _ = event
+        painter = QPainter(self)
+        painter.setRenderHint(RENDER_ANTIALIASING, True)
+        painter.setRenderHint(RENDER_TEXT_ANTIALIASING, True)
+        painter.setRenderHint(RENDER_SMOOTH_PIXMAP, True)
+
+        bounds = QRectF(self.rect())
+        painter.setPen(PEN_NONE)
+        painter.fillRect(bounds, QBrush(QColor(self._bg_hex)))
+
+        if self._image is not None and not self._image.isNull():
+            avail = bounds.adjusted(3.0, 3.0, -3.0, -3.0)
+            img_w = max(1.0, float(self._image.width()))
+            img_h = max(1.0, float(self._image.height()))
+            aspect = img_w / img_h
+            if avail.width() / max(1.0, avail.height()) > aspect:
+                draw_h = avail.height()
+                draw_w = draw_h * aspect
+            else:
+                draw_w = avail.width()
+                draw_h = draw_w / aspect
+            self._target_rect = QRectF(
+                avail.center().x() - draw_w / 2.0,
+                avail.center().y() - draw_h / 2.0,
+                draw_w,
+                draw_h,
+            )
+            painter.drawImage(self._target_rect, self._image)
+        painter.end()
+
+    def mouseMoveEvent(self, event: Optional[QMouseEvent]) -> None:  # noqa: N802
+        if (
+            event is None
+            or self._fig is None
+            or self._image is None
+            or self._image.isNull()
+            or self._target_rect.width() <= 1.0
+            or self._target_rect.height() <= 1.0
+        ):
+            return
+        pos_fn = getattr(event, "position", None)
+        if callable(pos_fn):
+            pt = pos_fn()
+            mx, my = float(pt.x()), float(pt.y())
+        else:
+            mx, my = float(event.x()), float(event.y())
+        if not self._target_rect.contains(mx, my):
+            return
+
+        rel_x = (mx - self._target_rect.left()) / self._target_rect.width()
+        rel_y = (my - self._target_rect.top()) / self._target_rect.height()
+        fx = rel_x * float(self._image.width())
+        fy = (1.0 - rel_y) * float(self._image.height())
+
+        axes_list = getattr(self._fig, "axes", ())
+        for ax in reversed(list(axes_list)):
+            if not getattr(ax, "axison", False) or not ax.get_visible():
+                continue
+            bbox = getattr(ax, "bbox", None)
+            if bbox is None or not bbox.contains(fx, fy):
+                continue
+            try:
+                xdata, ydata = ax.transData.inverted().transform((fx, fy))
+                self._on_hover(float(xdata), float(ydata))
+            except (RuntimeError, TypeError, ValueError):
+                pass
+            return
 
 
 class SvgChartFallbackWidget(QWidget):
@@ -152,7 +234,7 @@ class SvgChartFallbackWidget(QWidget):
             painter.setPen(QPen(QColor(self._border_hex), 1.0))
             painter.drawRoundedRect(card, 10.0, 10.0)
             font = QFont(self.font())
-            font.setPointSize(10)
+            font.setPointSize(9)
             font.setWeight(FONT_DEMIBOLD)
             painter.setFont(font)
             painter.setPen(QColor(self._text_hex))
@@ -168,7 +250,7 @@ class ChartCanvasWidget(QFrame):
         super().__init__(parent)
         self.setObjectName("ediChartCanvasWidget")
         self.setFrameShape(QFrame.Shape.StyledPanel)
-        self.setMinimumHeight(310)
+        self.setMinimumHeight(290)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
         self._last_result: Optional[MergeResult] = None
@@ -179,8 +261,6 @@ class ChartCanvasWidget(QFrame):
         self._last_watermark: str = ""
         self._last_include_logo: bool = True
         self._active_backend: str = "empty"
-        self._mpl_canvas_widget: Optional[QWidget] = None
-        self._mpl_cid: Optional[int] = None
 
         outer_layout = QVBoxLayout(self)
         outer_layout.setContentsMargins(4, 4, 4, 4)
@@ -190,54 +270,30 @@ class ChartCanvasWidget(QFrame):
         self._stack = QStackedLayout(self._stack_host)
         self._stack.setContentsMargins(0, 0, 0, 0)
 
-        self._mpl_host = QWidget(self._stack_host)
-        self._mpl_host_layout = QVBoxLayout(self._mpl_host)
-        self._mpl_host_layout.setContentsMargins(0, 0, 0, 0)
-
+        self._mpl_preview = _MplHiDpiPreviewWidget(self._update_hover_coords, self._stack_host)
         self._svg_widget = SvgChartFallbackWidget(self._stack_host)
 
-        self._stack.addWidget(self._mpl_host)
+        self._stack.addWidget(self._mpl_preview)
         self._stack.addWidget(self._svg_widget)
         self._stack.setCurrentWidget(self._svg_widget)
 
         self.hover_label = QLabel("Ready — run Merge to inspect interactive diagnostics.", self)
         self.hover_label.setAlignment(ALIGN_LEFT | ALIGN_VCENTER)
-        self.hover_label.setMinimumHeight(18)
+        self.hover_label.setMinimumHeight(20)
+        self.hover_label.setContentsMargins(2, 1, 2, 1)
+        h_font = QFont(self.hover_label.font())
+        h_font.setPointSizeF(7.8)
+        self.hover_label.setFont(h_font)
 
         outer_layout.addWidget(self._stack_host, 1)
         outer_layout.addWidget(self.hover_label, 0)
 
     def _dispose_mpl_canvas(self) -> None:
-        """Detach and schedule cleanup of any existing FigureCanvasQTAgg widget."""
-        if self._mpl_canvas_widget is not None:
-            canvas_obj = self._mpl_canvas_widget
-            if self._mpl_cid is not None and hasattr(canvas_obj, "mpl_disconnect"):
-                try:
-                    canvas_obj.mpl_disconnect(self._mpl_cid)  # type: ignore[attr-defined]
-                except (RuntimeError, TypeError, ValueError) as exc:
-                    QgsMessageLog.logMessage(
-                        f"Canvas disconnect note: {exc}",
-                        LOG_TAG,
-                        Qgis.MessageLevel.Info,
-                    )
-            self._mpl_host_layout.removeWidget(canvas_obj)
-            canvas_obj.setParent(None)
-            canvas_obj.deleteLater()
-            self._mpl_canvas_widget = None
-            self._mpl_cid = None
+        """Release active Matplotlib figure/image buffer."""
+        self._mpl_preview.clear_figure()
 
-    def _on_mpl_hover(self, event: object) -> None:
-        """Format live cursor coordinates into UTC/numeric readout on motion_notify_event."""
-        xdata = getattr(event, "xdata", None)
-        ydata = getattr(event, "ydata", None)
-        inaxes = getattr(event, "inaxes", None)
-        if inaxes is None or xdata is None or ydata is None:
-            return
-        try:
-            xf = float(xdata)
-            yf = float(ydata)
-        except (TypeError, ValueError):
-            return
+    def _update_hover_coords(self, xf: float, yf: float) -> None:
+        """Format live cursor coordinates into UTC/numeric readout on mouse hover."""
         if not (math.isfinite(xf) and math.isfinite(yf)):
             return
         if self._last_kind in _TEMPORAL_KINDS and xf > 9.0e8:
@@ -261,7 +317,7 @@ class ChartCanvasWidget(QFrame):
         watermark_text: str = "",
         include_logo: bool = True,
     ) -> None:
-        """Render diagnostic chart via interactive FigureCanvasQTAgg or pure-Qt QSvgRenderer."""
+        """Render diagnostic chart via aspect-preserving HiDPI Matplotlib or pure-Qt SVG."""
         norm_kind = kind if kind in CHART_KINDS else "timeseries"
         theme_obj = get_chart_theme(theme)
         self._svg_widget.set_theme_colors(
@@ -280,37 +336,31 @@ class ChartCanvasWidget(QFrame):
             self.clear_chart()
             return
 
-        canvas_cls = _load_mpl_canvas_class()
-        if canvas_cls is not None:
+        if MATPLOTLIB_AVAILABLE and ChartEngine.is_matplotlib_available():
             fig = ChartEngine.build_matplotlib_figure(
                 result=result,
                 kind=norm_kind,
                 field_name=field_name,
                 theme=theme_obj.name,
                 cv_report=cv_report,
-                figsize=(9.6, 5.5),
-                dpi=108,
+                figsize=(7.8, 4.65),
+                dpi=144,
                 watermark_text=watermark_text,
                 include_logo=include_logo,
             )
-            if fig is not None:
-                self._dispose_mpl_canvas()
-                canvas_widget = canvas_cls(fig)
-                canvas_widget.setSizePolicy(
-                    QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
-                )
-                self._mpl_host_layout.addWidget(canvas_widget)
-                if hasattr(canvas_widget, "mpl_connect"):
-                    self._mpl_cid = canvas_widget.mpl_connect(
-                        "motion_notify_event", self._on_mpl_hover
-                    )
-                if hasattr(canvas_widget, "draw_idle"):
-                    canvas_widget.draw_idle()
-                self._mpl_canvas_widget = canvas_widget
-                self._stack.setCurrentWidget(self._mpl_host)
+            canvas_agg = getattr(fig, "canvas", None) if fig is not None else None
+            if fig is not None and canvas_agg is not None and hasattr(canvas_agg, "draw"):
+                canvas_agg.draw()
+                cw, ch = canvas_agg.get_width_height()
+                raw_rgba = bytes(canvas_agg.buffer_rgba())
+                qimg = QImage(
+                    raw_rgba, cw, ch, cw * 4, QImage.Format.Format_RGBA8888
+                ).copy()
+                self._mpl_preview.set_figure_image(fig, qimg, theme_obj.figure_bg)
+                self._stack.setCurrentWidget(self._mpl_preview)
                 self._active_backend = "matplotlib"
                 self.hover_label.setText(
-                    f"Interactive preview ({norm_kind}, {theme_obj.name}) — move cursor to inspect."
+                    f"Interactive preview ({norm_kind} · {theme_obj.name}) — move cursor over chart."
                 )
                 return
 
@@ -327,7 +377,7 @@ class ChartCanvasWidget(QFrame):
         self._svg_widget.set_svg_content(svg_str)
         self._stack.setCurrentWidget(self._svg_widget)
         self._active_backend = "svg_qpainter"
-        self.hover_label.setText(f"Vector preview ({norm_kind}, {theme_obj.name}).")
+        self.hover_label.setText(f"Vector preview ({norm_kind} · {theme_obj.name}).")
 
     def clear_chart(self) -> None:
         """Reset preview canvas to empty state and release active Matplotlib figure."""

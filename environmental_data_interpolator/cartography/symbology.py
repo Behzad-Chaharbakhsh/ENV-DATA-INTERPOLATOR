@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
@@ -22,6 +23,7 @@ from qgis.core import (
     QgsClassificationQuantile,
     QgsColorRamp,
     QgsExpressionContextUtils,
+    QgsFeatureRequest,
     QgsFillSymbol,
     QgsGradientColorRamp,
     QgsGradientStop,
@@ -30,6 +32,7 @@ from qgis.core import (
     QgsMarkerLineSymbolLayer,
     QgsMarkerSymbol,
     QgsMessageLog,
+    QgsPalLayerSettings,
     QgsProperty,
     QgsRenderContext,
     QgsRendererCategory,
@@ -41,13 +44,18 @@ from qgis.core import (
     QgsSingleSymbolRenderer,
     QgsStyle,
     QgsSymbolLayer,
+    QgsTextBackgroundSettings,
+    QgsTextFormat,
     QgsUnitTypes,
     QgsVectorLayer,
+    QgsVectorLayerSimpleLabeling,
     QgsWkbTypes,
 )
-from qgis.PyQt.QtGui import QColor
+from qgis.PyQt.QtCore import QSizeF
+from qgis.PyQt.QtGui import QColor, QFont
 
-from ..core.models import MergeResult
+from ..core.geodesy import MetricProjector, is_valid_lon_lat
+from ..core.models import MergedRecord, MergeResult
 from .compat import (
     BRUSH_SOLID,
     CAP_ROUND,
@@ -758,10 +766,356 @@ def _is_field_categorical(
     return False
 
 
+@dataclass(frozen=True)
+class StationaryHubSummary:
+    """Consolidated summary of a multi-record stationary stay hub for 2D map visualization."""
+
+    hub_rank: int
+    rep_source_row: int
+    record_count: int
+    duration_seconds: float
+    latitude: float
+    longitude: float
+    east_m: float
+    north_m: float
+    mean_value: Optional[float]
+    max_value: Optional[float]
+    member_source_rows: tuple[int, ...]
+
+
+def _extract_rec_metric_float(rec: MergedRecord, field_name: str) -> Optional[float]:
+    if field_name in rec.numeric_values:
+        val = rec.numeric_values.get(field_name)
+        if val is not None and math.isfinite(float(val)):
+            return float(val)
+    if field_name == "confidence_score":
+        return float(rec.confidence_score)
+    if field_name == "uncertainty_radius_95_m" and rec.uncertainty_radius_95_m is not None:
+        fv = float(rec.uncertainty_radius_95_m)
+        return fv if math.isfinite(fv) else None
+    if field_name == "speed_mps" and rec.speed_mps is not None:
+        fv = float(rec.speed_mps)
+        return fv if math.isfinite(fv) else None
+    raw = rec.values.get(field_name)
+    if raw is not None and str(raw).strip():
+        try:
+            fv = float(str(raw).strip())
+        except ValueError:
+            return None
+        return fv if math.isfinite(fv) else None
+    return None
+
+
+def summarize_stationary_hubs(
+    result: MergeResult,
+    active_field: str = "",
+    merge_radius_m: float = 45.0,
+    min_records: int = 10,
+) -> list[StationaryHubSummary]:
+    """Consolidate co-located stationary records into proportional dwell hubs with duration & avg/peak."""
+    stat_recs = [
+        rec
+        for rec in result.records
+        if rec.latitude is not None
+        and rec.longitude is not None
+        and is_valid_lon_lat(float(rec.longitude), float(rec.latitude))
+        and (
+            rec.regime == "dwell_hold"
+            or (rec.movement_mode == "stationary" and rec.dwell_cluster_id is not None)
+        )
+    ]
+    if len(stat_recs) < min_records:
+        return []
+
+    coords = [
+        (float(r.latitude), float(r.longitude))
+        for r in stat_recs
+        if r.latitude is not None and r.longitude is not None
+    ]
+    projector = MetricProjector.from_coordinates(coords)
+    lats = [c[0] for c in coords]
+    lons = [c[1] for c in coords]
+    east_arr, north_arr = projector.forward_many(lats, lons)
+
+    # Pass 1: greedy metric hub seeding within merge_radius_m
+    centers: list[list[float]] = []  # [sum_e, sum_n, count]
+    for idx in range(len(stat_recs)):
+        ev = float(east_arr[idx])
+        nv = float(north_arr[idx])
+        best_j = -1
+        best_d = merge_radius_m + 1.0
+        for j, c_info in enumerate(centers):
+            ce = c_info[0] / c_info[2]
+            cn = c_info[1] / c_info[2]
+            dist = math.hypot(ev - ce, nv - cn)
+            if dist <= merge_radius_m and dist < best_d:
+                best_d = dist
+                best_j = j
+        if best_j >= 0:
+            centers[best_j][0] += ev
+            centers[best_j][1] += nv
+            centers[best_j][2] += 1.0
+        else:
+            centers.append([ev, nv, 1.0])
+
+    # Pass 2: assign every stationary record to nearest consolidated hub center
+    final_centroids = [(c[0] / c[2], c[1] / c[2]) for c in centers]
+    grouped: dict[int, list[tuple[float, float, MergedRecord]]] = {}
+    for idx, rec in enumerate(stat_recs):
+        ev = float(east_arr[idx])
+        nv = float(north_arr[idx])
+        best_j = min(
+            range(len(final_centroids)),
+            key=lambda j: math.hypot(ev - final_centroids[j][0], nv - final_centroids[j][1]),
+        )
+        grouped.setdefault(best_j, []).append((ev, nv, rec))
+
+    qualifying = [
+        items
+        for items in grouped.values()
+        if len(items) >= min_records
+    ]
+    if not qualifying:
+        return []
+
+    qualifying.sort(key=lambda items: (-len(items), min(it[2].timestamp for it in items)))
+    summaries: list[StationaryHubSummary] = []
+
+    for rank, items in enumerate(qualifying, start=1):
+        ordered_items = sorted(items, key=lambda it: (it[2].timestamp, it[2].source_row))
+        recs = [it[2] for it in ordered_items]
+        mean_e = float(np.mean([it[0] for it in ordered_items]))
+        mean_n = float(np.mean([it[1] for it in ordered_items]))
+        hub_lat, hub_lon = projector.to_wgs84(mean_e, mean_n)
+
+        dur_s = 60.0
+        for k in range(1, len(recs)):
+            dt = float(recs[k].timestamp) - float(recs[k - 1].timestamp)
+            if 0.0 < dt <= 7200.0:
+                dur_s += dt
+            elif dt > 7200.0:
+                dur_s += 60.0
+
+        scored_pairs = [
+            (r, v)
+            for r in recs
+            for v in (_extract_rec_metric_float(r, active_field),)
+            if v is not None
+        ]
+        if scored_pairs:
+            vals_arr = np.asarray([p[1] for p in scored_pairs], dtype=np.float64)
+            mean_v: Optional[float] = float(np.mean(vals_arr))
+            max_v: Optional[float] = float(np.max(vals_arr))
+            rep_rec = min(
+                scored_pairs,
+                key=lambda p: (abs(p[1] - float(mean_v)), p[0].source_row),
+            )[0]
+        else:
+            mean_v = None
+            max_v = None
+            rep_rec = recs[len(recs) // 2]
+
+        summaries.append(
+            StationaryHubSummary(
+                hub_rank=rank,
+                rep_source_row=int(rep_rec.source_row),
+                record_count=len(recs),
+                duration_seconds=dur_s,
+                latitude=float(hub_lat),
+                longitude=float(hub_lon),
+                east_m=mean_e,
+                north_m=mean_n,
+                mean_value=mean_v,
+                max_value=max_v,
+                member_source_rows=tuple(int(r.source_row) for r in recs),
+            )
+        )
+    return summaries
+
+
+def _build_hub_symbol_expressions(
+    hubs: Sequence[StationaryHubSummary],
+    has_regime: bool,
+    has_source_row: bool,
+) -> tuple[Optional[str], Optional[str]]:
+    if not has_source_row or not hubs:
+        if not has_regime:
+            return None, None
+        return (
+            "CASE WHEN \"regime\" = 'exact_match' THEN 2.85 "
+            "WHEN \"regime\" = 'dwell_hold' THEN 2.45 ELSE 2.15 END",
+            "CASE WHEN \"regime\" = 'exact_match' THEN 0.48 ELSE 0.26 END",
+        )
+
+    top_hubs = list(hubs[:12])
+    size_clauses: list[str] = []
+    rep_ids: list[str] = []
+    for h in top_hubs:
+        sz_mm = min(9.0, 4.4 + 1.05 * math.log10(max(10, h.record_count)))
+        size_clauses.append(f'WHEN "source_row" = {h.rep_source_row} THEN {sz_mm:.2f}')
+        rep_ids.append(str(h.rep_source_row))
+
+    if has_regime:
+        size_tail = (
+            "WHEN \"regime\" = 'dwell_hold' THEN 1.35 "
+            "WHEN \"regime\" = 'exact_match' THEN 2.85 ELSE 2.25 END"
+        )
+        stroke_expr = (
+            f"CASE WHEN \"source_row\" IN ({', '.join(rep_ids)}) THEN 0.68 "
+            "WHEN \"regime\" = 'exact_match' THEN 0.48 ELSE 0.26 END"
+        )
+    else:
+        size_tail = "ELSE 2.25 END"
+        stroke_expr = f"CASE WHEN \"source_row\" IN ({', '.join(rep_ids)}) THEN 0.68 ELSE 0.30 END"
+
+    size_expr = f"CASE {' '.join(size_clauses)} {size_tail}"
+    return size_expr, stroke_expr
+
+
+def _short_metric_label_and_unit(field_name: str) -> tuple[str, str]:
+    raw = str(field_name or "").strip()
+    low = raw.lower()
+    if "pm 2.5" in low or "pm2.5" in low or "pm2,5" in low:
+        return "PM2.5", "µg/m³"
+    if "pm 10" in low or "pm10" in low:
+        return "PM10", "µg/m³"
+    if "pm 1" in low or "pm1" in low:
+        return "PM1", "µg/m³"
+    if "no2" in low:
+        return "NO₂", "ppb" if "ppb" in low else ("µg/m³" if "ug" in low else "")
+    if "voc" in low:
+        return "VOC", "ppb" if "ppb" in low else ""
+    if "aqi" in low:
+        return raw.split("(")[0].strip() or "AQI", ""
+    if low == "confidence_score":
+        return "GPS Confidence", "%"
+    if "(" in raw and raw.endswith(")"):
+        name_part, unit_part = raw.rsplit("(", 1)
+        clean_unit = unit_part[:-1].strip().replace("ug/m3", "µg/m³")
+        return name_part.strip() or raw, clean_unit
+    return raw or "Value", ""
+
+
+def _apply_stationary_hub_order_and_labels(
+    pts_layer: QgsVectorLayer,
+    hubs: Sequence[StationaryHubSummary],
+    active_field: str = "",
+) -> None:
+    """Order proportional hub markers above stacked stationary rows and attach clean callout pills."""
+    names = set(pts_layer.fields().names())
+    pts_layer.setCustomProperty("edi/stationary_hub_count", len(hubs))
+    if "source_row" not in names or not hubs:
+        pts_layer.setLabelsEnabled(False)
+        return
+
+    top_hubs = list(hubs[:12])
+    rep_ids_csv = ", ".join(str(h.rep_source_row) for h in top_hubs)
+    rend = pts_layer.renderer()
+    if rend is not None and hasattr(rend, "setOrderBy") and hasattr(rend, "setOrderByEnabled"):
+        if "regime" in names:
+            order_expr = (
+                f"CASE WHEN \"source_row\" IN ({rep_ids_csv}) THEN 2 "
+                "WHEN \"regime\" = 'dwell_hold' THEN 0 ELSE 1 END"
+            )
+        else:
+            order_expr = f"CASE WHEN \"source_row\" IN ({rep_ids_csv}) THEN 1 ELSE 0 END"
+        order_by = QgsFeatureRequest.OrderBy(
+            [QgsFeatureRequest.OrderByClause(order_expr, ascending=True)]
+        )
+        rend.setOrderBy(order_by)
+        rend.setOrderByEnabled(True)
+
+    major_hubs = [
+        h for h in top_hubs if h.record_count >= 25 and h.duration_seconds >= 1800.0
+    ][:4]
+    badge_hubs = major_hubs if major_hubs else [h for h in top_hubs if h.record_count >= 20][:3]
+    if not badge_hubs:
+        pts_layer.setLabelsEnabled(False)
+        return
+
+    metric_lbl, unit_lbl = _short_metric_label_and_unit(active_field)
+    unit_suffix = f" {unit_lbl}" if unit_lbl and unit_lbl != "%" else unit_lbl
+
+    when_parts: list[str] = []
+    prio_parts: list[str] = []
+    for h in badge_hubs:
+        if h.duration_seconds >= 3600.0:
+            dur_txt = f"{h.duration_seconds / 3600.0:.1f} hr"
+        else:
+            dur_txt = f"{max(1.0, h.duration_seconds / 60.0):.0f} min"
+        line1 = f"Stay #{h.hub_rank}  •  {dur_txt} ({h.record_count:,} readings)"
+        if h.mean_value is not None and h.max_value is not None:
+            if unit_lbl == "%":
+                line2 = f"Mean {metric_lbl}: {h.mean_value:.0f}%  |  Max: {h.max_value:.0f}%"
+            else:
+                mean_s = _format_scalar_value(h.mean_value)
+                max_s = _format_scalar_value(h.max_value)
+                line2 = f"Mean {metric_lbl}: {mean_s}{unit_suffix}  |  Max: {max_s}"
+            badge_txt = f"{line1}\n{line2}"
+        else:
+            badge_txt = line1
+        escaped_txt = badge_txt.replace("'", "''")
+        when_parts.append(f"WHEN \"source_row\" = {h.rep_source_row} THEN '{escaped_txt}'")
+        prio_val = max(3, 12 - int(h.hub_rank))
+        prio_parts.append(f"WHEN \"source_row\" = {h.rep_source_row} THEN {prio_val}")
+
+    pal = QgsPalLayerSettings()
+    pal.fieldName = f"CASE {' '.join(when_parts)} ELSE '' END"
+    pal.isExpression = True
+    pal.priority = 10
+    pal_prop_ns = getattr(QgsPalLayerSettings, "Property", QgsPalLayerSettings)
+    prio_prop = getattr(pal_prop_ns, "Priority", None)
+    if prio_prop is not None:
+        ddp = pal.dataDefinedProperties()
+        ddp.setProperty(prio_prop, QgsProperty.fromExpression(f"CASE {' '.join(prio_parts)} ELSE 0 END"))
+        pal.setDataDefinedProperties(ddp)
+    placement_ns = getattr(Qgis, "LabelPlacement", None)
+    if placement_ns is not None and hasattr(placement_ns, "AroundPoint"):
+        pal.placement = placement_ns.AroundPoint
+    elif hasattr(QgsPalLayerSettings, "AroundPoint"):
+        pal.placement = QgsPalLayerSettings.AroundPoint  # type: ignore[attr-defined]
+    pal.dist = 2.6
+    pal.distUnits = QgsUnitTypes.RenderUnit.RenderMillimeters
+    if hasattr(pal, "obstacleSettings"):
+        obs = pal.obstacleSettings()
+        if hasattr(obs, "setIsObstacle"):
+            obs.setIsObstacle(True)
+            pal.setObstacleSettings(obs)
+
+    fmt = QgsTextFormat()
+    font = QFont("DejaVu Sans", 6)
+    font.setBold(True)
+    fmt.setFont(font)
+    fmt.setSize(6.5)
+    if hasattr(fmt, "setLineHeight"):
+        fmt.setLineHeight(1.22)
+    fmt.setColor(QColor("#f8fafc"))
+
+    bg = QgsTextBackgroundSettings()
+    bg.setEnabled(True)
+    bg.setType(QgsTextBackgroundSettings.ShapeType.ShapeRectangle)
+    bg.setSizeType(QgsTextBackgroundSettings.SizeType.SizeBuffer)
+    bg.setSize(QSizeF(1.7, 0.95))
+    bg.setSizeUnit(QgsUnitTypes.RenderUnit.RenderMillimeters)
+    bg.setRadii(QSizeF(1.1, 1.1))
+    bg.setRadiiUnit(QgsUnitTypes.RenderUnit.RenderMillimeters)
+    bg.setFillColor(QColor(15, 23, 42, 230))
+    bg.setStrokeColor(QColor("#14b8a6"))
+    bg.setStrokeWidth(0.30)
+    bg.setStrokeWidthUnit(QgsUnitTypes.RenderUnit.RenderMillimeters)
+    fmt.setBackground(bg)
+    pal.setFormat(fmt)
+
+    pts_layer.setLabeling(QgsVectorLayerSimpleLabeling(pal))
+    pts_layer.setLabelsEnabled(True)
+
+
 def _build_point_symbol(
     fill_color: QColor,
     has_regime: bool,
     opacity: float = 0.92,
+    size_expr: Optional[str] = None,
+    stroke_expr: Optional[str] = None,
 ) -> QgsMarkerSymbol:
     sl = QgsSimpleMarkerSymbolLayer(
         QgsSimpleMarkerSymbolLayerBase.Shape.Circle,
@@ -773,20 +1127,29 @@ def _build_point_symbol(
     sl.setStrokeWidth(0.32)
     sl.setStrokeWidthUnit(QgsUnitTypes.RenderUnit.RenderMillimeters)
 
-    if has_regime:
+    eff_size_expr = size_expr or (
+        "CASE WHEN \"regime\" = 'exact_match' THEN 2.85 "
+        "WHEN \"regime\" = 'dwell_hold' THEN 2.45 ELSE 2.15 END"
+        if has_regime
+        else None
+    )
+    eff_stroke_expr = stroke_expr or (
+        "CASE WHEN \"regime\" = 'exact_match' THEN 0.48 ELSE 0.26 END"
+        if has_regime
+        else None
+    )
+
+    if eff_size_expr:
         sl.setDataDefinedProperty(
             _prop_enum("PropertySize"),
-            QgsProperty.fromExpression(
-                "CASE WHEN \"regime\" = 'exact_match' THEN 2.85 "
-                "WHEN \"regime\" = 'dwell_hold' THEN 2.45 ELSE 2.15 END"
-            ),
+            QgsProperty.fromExpression(eff_size_expr),
         )
+    if eff_stroke_expr:
         sl.setDataDefinedProperty(
             _prop_enum("PropertyStrokeWidth"),
-            QgsProperty.fromExpression(
-                "CASE WHEN \"regime\" = 'exact_match' THEN 0.48 ELSE 0.26 END"
-            ),
+            QgsProperty.fromExpression(eff_stroke_expr),
         )
+    if has_regime:
         sl.setDataDefinedProperty(
             _prop_enum("PropertyStrokeStyle"),
             QgsProperty.fromExpression(
@@ -799,18 +1162,48 @@ def _build_point_symbol(
     return sym
 
 
+def _find_indoor_jitter_segment_ids(
+    result: MergeResult,
+    hubs: Sequence[StationaryHubSummary],
+) -> list[int]:
+    """Identify short indoor Wi-Fi/GNSS bounce segments entirely inside major stationary hubs."""
+    major = [h for h in hubs if h.record_count >= 25 and h.duration_seconds >= 1800.0]
+    if not major or not result.segments:
+        return []
+    jitter_ids: list[int] = []
+    for seg in result.segments:
+        if seg.length_m >= 135.0 or not seg.coordinates:
+            continue
+        for h in major:
+            cos_lat = math.cos(math.radians(h.latitude))
+            inside = True
+            for pt in seg.coordinates:
+                dx = (float(pt.lon) - h.longitude) * 111320.0 * cos_lat
+                dy = (float(pt.lat) - h.latitude) * 110574.0
+                if math.hypot(dx, dy) > 90.0:
+                    inside = False
+                    break
+            if inside:
+                jitter_ids.append(int(seg.segment_id))
+                break
+    return jitter_ids
+
+
 def _build_route_symbol(
     core_color: QColor,
     has_location_method: bool,
     opacity: float = 0.92,
+    has_length_m: bool = False,
+    hidden_segment_ids: Sequence[int] = (),
 ) -> QgsLineSymbol:
     dash_expr = (
         "CASE WHEN \"location_method\" IN "
         "('boundary_anchor_hold', 'corridor_metro', 'linear_fallback') "
         "THEN 'dash' ELSE 'solid' END"
     )
+    hide_csv = ", ".join(str(int(sid)) for sid in hidden_segment_ids[:400])
 
-    casing = QgsSimpleLineSymbolLayer(QColor("#0f172a"), 1.35, PEN_SOLID)
+    casing = QgsSimpleLineSymbolLayer(QColor("#0f172a"), 1.12, PEN_SOLID)
     casing.setWidthUnit(QgsUnitTypes.RenderUnit.RenderMillimeters)
     casing.setPenCapStyle(CAP_ROUND)
     casing.setPenJoinStyle(JOIN_ROUND)
@@ -819,9 +1212,16 @@ def _build_route_symbol(
             _prop_enum("PropertyStrokeStyle"),
             QgsProperty.fromExpression(dash_expr),
         )
+    if hide_csv:
+        casing.setDataDefinedProperty(
+            _prop_enum("PropertyWidth"),
+            QgsProperty.fromExpression(
+                f"CASE WHEN \"segment_id\" IN ({hide_csv}) THEN 0.0 ELSE 1.12 END"
+            ),
+        )
     casing.setLocked(True)
 
-    core = QgsSimpleLineSymbolLayer(core_color, 0.85, PEN_SOLID)
+    core = QgsSimpleLineSymbolLayer(core_color, 0.72, PEN_SOLID)
     core.setWidthUnit(QgsUnitTypes.RenderUnit.RenderMillimeters)
     core.setPenCapStyle(CAP_ROUND)
     core.setPenJoinStyle(JOIN_ROUND)
@@ -830,20 +1230,45 @@ def _build_route_symbol(
             _prop_enum("PropertyStrokeStyle"),
             QgsProperty.fromExpression(dash_expr),
         )
+    if hide_csv:
+        core.setDataDefinedProperty(
+            _prop_enum("PropertyWidth"),
+            QgsProperty.fromExpression(
+                f"CASE WHEN \"segment_id\" IN ({hide_csv}) THEN 0.0 ELSE 0.72 END"
+            ),
+        )
 
     arrow_head = QgsSimpleMarkerSymbolLayer(
         QgsSimpleMarkerSymbolLayerBase.Shape.ArrowHeadFilled,
-        2.2,
+        1.95,
     )
     arrow_head.setSizeUnit(QgsUnitTypes.RenderUnit.RenderMillimeters)
     arrow_head.setColor(QColor("#0f172a"))
     arrow_head.setStrokeColor(QColor("#ffffff"))
-    arrow_head.setStrokeWidth(0.22)
+    arrow_head.setStrokeWidth(0.28)
     arrow_head.setStrokeWidthUnit(QgsUnitTypes.RenderUnit.RenderMillimeters)
+    if hide_csv and has_length_m:
+        arrow_expr = (
+            f"CASE WHEN \"segment_id\" IN ({hide_csv}) OR \"length_m\" < 22 THEN 0.0 "
+            "WHEN \"length_m\" < 55 THEN 1.45 ELSE 1.95 END"
+        )
+        arrow_head.setDataDefinedProperty(
+            _prop_enum("PropertySize"),
+            QgsProperty.fromExpression(arrow_expr),
+        )
+    elif has_length_m:
+        arrow_head.setDataDefinedProperty(
+            _prop_enum("PropertySize"),
+            QgsProperty.fromExpression(
+                'CASE WHEN "length_m" < 22 THEN 0.0 WHEN "length_m" < 55 THEN 1.45 ELSE 1.95 END'
+            ),
+        )
     arrow_marker = QgsMarkerSymbol([arrow_head])
 
-    marker_line = QgsMarkerLineSymbolLayer(True, 14.0)
+    marker_line = QgsMarkerLineSymbolLayer(True, 20.0)
     marker_line.setIntervalUnit(QgsUnitTypes.RenderUnit.RenderMillimeters)
+    if hasattr(marker_line, "setAverageAngleLength"):
+        marker_line.setAverageAngleLength(4.0)
     marker_line.setSubSymbol(arrow_marker)
     marker_line.setLocked(True)
 
@@ -852,13 +1277,13 @@ def _build_route_symbol(
     return line_sym
 
 
-def _build_surface_fill_symbol(fill_color: QColor, opacity: float = 0.68) -> QgsFillSymbol:
+def _build_surface_fill_symbol(fill_color: QColor, opacity: float = 0.38) -> QgsFillSymbol:
     sl = QgsSimpleFillSymbolLayer(
         fill_color,
         BRUSH_SOLID,
-        QColor("#1e293b"),
+        QColor(30, 41, 59, 130),
         PEN_SOLID,
-        0.22,
+        0.16,
     )
     sl.setStrokeWidthUnit(QgsUnitTypes.RenderUnit.RenderMillimeters)
     sym = QgsFillSymbol([sl])
@@ -1157,36 +1582,42 @@ def _build_graduated_renderer(
 def _style_anchors_layer(anchors_layer: QgsVectorLayer) -> None:
     halo_ring = QgsSimpleMarkerSymbolLayer(
         QgsSimpleMarkerSymbolLayerBase.Shape.Circle,
-        3.6,
+        2.15,
     )
     halo_ring.setSizeUnit(QgsUnitTypes.RenderUnit.RenderMillimeters)
     halo_ring.setColor(QColor(255, 255, 255, 0))
     halo_ring.setStrokeColor(QColor("#ffffff"))
-    halo_ring.setStrokeWidth(0.68)
+    halo_ring.setStrokeWidth(0.38)
     halo_ring.setStrokeWidthUnit(QgsUnitTypes.RenderUnit.RenderMillimeters)
 
     outer_ring = QgsSimpleMarkerSymbolLayer(
         QgsSimpleMarkerSymbolLayerBase.Shape.Circle,
-        3.2,
+        1.85,
     )
     outer_ring.setSizeUnit(QgsUnitTypes.RenderUnit.RenderMillimeters)
-    outer_ring.setColor(QColor(14, 165, 233, 36))
-    outer_ring.setStrokeColor(QColor("#0f172a"))
-    outer_ring.setStrokeWidth(0.42)
+    outer_ring.setColor(QColor(14, 165, 233, 28))
+    outer_ring.setStrokeColor(QColor("#334155"))
+    outer_ring.setStrokeWidth(0.28)
     outer_ring.setStrokeWidthUnit(QgsUnitTypes.RenderUnit.RenderMillimeters)
 
     cross = QgsSimpleMarkerSymbolLayer(
         QgsSimpleMarkerSymbolLayerBase.Shape.Cross,
-        1.9,
+        1.05,
     )
     cross.setSizeUnit(QgsUnitTypes.RenderUnit.RenderMillimeters)
-    cross.setStrokeColor(QColor("#0f172a"))
-    cross.setStrokeWidth(0.34)
+    cross.setStrokeColor(QColor("#334155"))
+    cross.setStrokeWidth(0.24)
     cross.setStrokeWidthUnit(QgsUnitTypes.RenderUnit.RenderMillimeters)
 
     sym = QgsMarkerSymbol([halo_ring, outer_ring, cross])
-    sym.setOpacity(0.95)
+    sym.setOpacity(0.62)
     anchors_layer.setRenderer(QgsSingleSymbolRenderer(sym))
+    if hasattr(anchors_layer, "setMapTipTemplate"):
+        anchors_layer.setMapTipTemplate(
+            "<div style='font-family:Segoe UI,sans-serif;font-size:8pt;padding:4px 6px;'>"
+            "<b>Observed Phone GPS Fix</b><br/>"
+            "UTC: [% coalesce(\"utc_time\", \"timestamp\") %]</div>"
+        )
 
 
 def _style_uncertainty_layer(uncertainty_layer: QgsVectorLayer) -> None:
@@ -1442,7 +1873,25 @@ def _apply_publication_symbology_impl(
             "edi/active_layer_col",
             pts_col if pts_col is not None else "__single__",
         )
-        has_regime = "regime" in pts_layer.fields().names()
+        pts_names = set(pts_layer.fields().names())
+        has_regime = "regime" in pts_names
+        has_source_row = "source_row" in pts_names
+        hubs = summarize_stationary_hubs(result, logical_pts_field) if has_source_row else []
+        hub_size_expr, hub_stroke_expr = _build_hub_symbol_expressions(
+            hubs,
+            has_regime=has_regime,
+            has_source_row=has_source_row,
+        )
+
+        def _make_pt_sym(col_val: QColor) -> QgsMarkerSymbol:
+            return _build_point_symbol(
+                col_val,
+                has_regime=has_regime,
+                opacity=0.92,
+                size_expr=hub_size_expr,
+                stroke_expr=hub_stroke_expr,
+            )
+
         if pts_col is not None and _is_field_categorical(pts_layer, pts_col, result):
             cats = _extract_distinct_categories(pts_layer, pts_col)
             if not cats and pts_col == "regime":
@@ -1452,14 +1901,13 @@ def _apply_publication_symbology_impl(
             cat_items: list[QgsRendererCategory] = []
             for idx, cval in enumerate(cats):
                 col = QColor(OKABE_ITO_PALETTE[idx % len(OKABE_ITO_PALETTE)])
-                sym = _build_point_symbol(col, has_regime=has_regime, opacity=0.92)
-                cat_items.append(QgsRendererCategory(cval, sym, cval))
+                cat_items.append(QgsRendererCategory(cval, _make_pt_sym(col), cval))
             pts_layer.setRenderer(QgsCategorizedSymbolRenderer(pts_col, cat_items))
         elif pts_col is not None:
             grad_rend, _ = _build_graduated_renderer(
                 layer=pts_layer,
                 col_name=pts_col,
-                symbol_factory=lambda c: _build_point_symbol(c, has_regime=has_regime, opacity=0.92),
+                symbol_factory=_make_pt_sym,
                 ramp_name=ramp_name,
                 classification=classification,
                 classes=classes,
@@ -1469,16 +1917,28 @@ def _apply_publication_symbology_impl(
             )
             pts_layer.setRenderer(grad_rend)
         else:
-            pts_layer.setRenderer(
-                QgsSingleSymbolRenderer(
-                    _build_point_symbol(QColor("#0d9488"), has_regime=has_regime, opacity=0.92)
-                )
+            pts_layer.setRenderer(QgsSingleSymbolRenderer(_make_pt_sym(QColor("#0d9488"))))
+        _apply_stationary_hub_order_and_labels(pts_layer, hubs, logical_pts_field)
+        if hasattr(pts_layer, "setMapTipTemplate") and pts_col is not None:
+            m_lbl, u_lbl = _short_metric_label_and_unit(logical_pts_field)
+            q_pts_col = _quote_ident(pts_col)
+            u_suf = f" {u_lbl}" if u_lbl and u_lbl != "%" else u_lbl
+            pts_layer.setMapTipTemplate(
+                "<div style='font-family:Segoe UI,sans-serif;font-size:8pt;padding:4px 6px;'>"
+                f"<b>{m_lbl}:</b> [% round({q_pts_col}, 2) %]{u_suf}<br/>"
+                "<b>Mode:</b> [% \"regime\" %] ([% \"movement_mode\" %])<br/>"
+                "<b>GPS Confidence:</b> [% round(\"confidence_score\", 0) %]%</div>"
             )
 
     # 3. Directional Trajectory Segments
     if is_layer_alive(bundle.routes_layer) and isinstance(bundle.routes_layer, QgsVectorLayer):
         rts_layer = bundle.routes_layer
-        has_loc_method = "location_method" in rts_layer.fields().names()
+        rts_field_names = set(rts_layer.fields().names())
+        has_loc_method = "location_method" in rts_field_names
+        has_len_m = "length_m" in rts_field_names
+        has_seg_id = "segment_id" in rts_field_names
+        rts_hubs = summarize_stationary_hubs(result, effective_field) if has_seg_id else []
+        jitter_ids = _find_indoor_jitter_segment_ids(result, rts_hubs) if has_seg_id else []
         rts_col = _resolve_layer_metric_field(rts_layer, effective_field)
         if rts_col is not None and _is_field_categorical(rts_layer, rts_col, result):
             cats = _extract_distinct_categories(rts_layer, rts_col)
@@ -1486,7 +1946,13 @@ def _apply_publication_symbology_impl(
                 cat_items = []
                 for idx, cval in enumerate(cats):
                     col = QColor(OKABE_ITO_PALETTE[idx % len(OKABE_ITO_PALETTE)])
-                    sym_line = _build_route_symbol(col, has_location_method=has_loc_method, opacity=0.92)
+                    sym_line = _build_route_symbol(
+                        col,
+                        has_location_method=has_loc_method,
+                        opacity=0.92,
+                        has_length_m=has_len_m,
+                        hidden_segment_ids=jitter_ids,
+                    )
                     cat_items.append(QgsRendererCategory(cval, sym_line, cval))
                 rts_layer.setRenderer(QgsCategorizedSymbolRenderer(rts_col, cat_items))
             else:
@@ -1496,6 +1962,8 @@ def _apply_publication_symbology_impl(
                             QColor("#0d9488"),
                             has_location_method=has_loc_method,
                             opacity=0.92,
+                            has_length_m=has_len_m,
+                            hidden_segment_ids=jitter_ids,
                         )
                     )
                 )
@@ -1507,6 +1975,8 @@ def _apply_publication_symbology_impl(
                     c,
                     has_location_method=has_loc_method,
                     opacity=0.92,
+                    has_length_m=has_len_m,
+                    hidden_segment_ids=jitter_ids,
                 ),
                 ramp_name=ramp_name,
                 classification=classification,
@@ -1523,8 +1993,17 @@ def _apply_publication_symbology_impl(
                         QColor("#0d9488"),
                         has_location_method=has_loc_method,
                         opacity=0.92,
+                        has_length_m=has_len_m,
+                        hidden_segment_ids=jitter_ids,
                     )
                 )
+            )
+        if hasattr(rts_layer, "setMapTipTemplate"):
+            rts_layer.setMapTipTemplate(
+                "<div style='font-family:Segoe UI,sans-serif;font-size:8pt;padding:4px 6px;'>"
+                "<b>Street Segment #[% \"segment_id\" %]</b> ([% \"movement_mode\" %])<br/>"
+                "Length: [% round(\"length_m\", 1) %] m &middot; "
+                "Speed: [% round(\"speed_kmh\", 1) %] km/h</div>"
             )
 
     # 4. 95% Positional Uncertainty Ellipses
@@ -1547,12 +2026,12 @@ def _apply_publication_symbology_impl(
             grad_surf, surf_specs = _build_graduated_renderer(
                 layer=surf_layer,
                 col_name=surf_col,
-                symbol_factory=lambda c: _build_surface_fill_symbol(c, opacity=0.68),
+                symbol_factory=lambda c: _build_surface_fill_symbol(c, opacity=0.38),
                 ramp_name=ramp_name,
                 classification=classification,
                 classes=classes,
                 use_who_bands=use_who_bands,
-                opacity=0.68,
+                opacity=0.38,
                 semantic_field_name=effective_field,
             )
             if is_25d:
@@ -1566,7 +2045,7 @@ def _apply_publication_symbology_impl(
                     cval,
                     _build_surface_fill_symbol(
                         QColor(OKABE_ITO_PALETTE[idx % len(OKABE_ITO_PALETTE)]),
-                        opacity=0.68,
+                        opacity=0.38,
                     ),
                     cval,
                 )
@@ -1640,8 +2119,10 @@ __all__ = [
     "OKABE_ITO_PALETTE",
     "SUPPORTED_CLASSIFICATIONS",
     "SUPPORTED_COLOR_RAMPS",
+    "StationaryHubSummary",
     "apply_publication_symbology",
     "pick_default_target_field",
     "resolve_color_ramp",
     "resolve_who_aqi_bands",
+    "summarize_stationary_hubs",
 ]

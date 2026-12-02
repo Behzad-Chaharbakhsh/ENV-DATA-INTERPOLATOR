@@ -19,12 +19,21 @@ from qgis.PyQt.QtGui import (
     QPainter,
     QPainterPath,
     QPaintEvent,
+    QPalette,
     QPen,
     QPixmap,
     QResizeEvent,
 )
 from qgis.PyQt.QtSvg import QSvgRenderer
-from qgis.PyQt.QtWidgets import QFrame, QLabel, QProgressBar, QSizePolicy, QWidget
+from qgis.PyQt.QtWidgets import (
+    QApplication,
+    QFrame,
+    QLabel,
+    QProgressBar,
+    QScrollArea,
+    QSizePolicy,
+    QWidget,
+)
 
 from ...cartography.compat import (
     ALIGN_CENTER,
@@ -44,6 +53,62 @@ from ...cartography.compat import (
 
 OWNER_GITHUB_URL = "https://github.com/Behzad-Chaharbakhsh"
 PLUGIN_GITHUB_URL = "https://github.com/Behzad-Chaharbakhsh/ENV-DATA-INTERPOLATOR"
+
+
+def _color_luminance(col: QColor) -> float:
+    return 0.299 * float(col.red()) + 0.587 * float(col.green()) + 0.114 * float(col.blue())
+
+
+def resolve_panel_theme(widget: Optional[QWidget] = None, use_base_role: bool = True) -> dict[str, str]:
+    """Return high-contrast CSS hex tokens adapted to QGIS Light, Blend-of-Gray, and Dark themes."""
+    pal = widget.palette() if widget is not None else QApplication.palette()
+    bg_role = QPalette.ColorRole.Base if use_base_role else QPalette.ColorRole.Window
+    bg_col = pal.color(bg_role)
+    win_col = pal.color(QPalette.ColorRole.Window)
+
+    is_dark_box = _color_luminance(bg_col) < 128.0
+    is_dark_win = _color_luminance(win_col) < 145.0
+
+    if is_dark_box:
+        return {
+            "is_dark": "1",
+            "text": "#e2e8f0",
+            "muted": "#cbd5e1",
+            "h3": "#2dd4bf",
+            "h4": "#38bdf8",
+            "link": "#60a5fa",
+            "banner_bg": "#115e59",
+            "banner_fg": "#f0fdfa",
+            "banner_sub": "#99f6e4",
+            "tbl_hdr_bg": "#334155",
+            "tbl_hdr_fg": "#f8fafc",
+            "tbl_border": "#475569",
+            "tbl_alt_bg": "#263142",
+            "code_bg": "#334155",
+            "code_fg": "#f8fafc",
+            "hint_fg": "#e2e8f0" if is_dark_win else "#334155",
+            "hint_accent": "#5eead4" if is_dark_win else "#0f766e",
+        }
+
+    return {
+        "is_dark": "0",
+        "text": "#0f172a",
+        "muted": "#334155",
+        "h3": "#0f766e",
+        "h4": "#1e3a8a",
+        "link": "#1d4ed8",
+        "banner_bg": "#ccfbf1",
+        "banner_fg": "#115e59",
+        "banner_sub": "#0f766e",
+        "tbl_hdr_bg": "#e2e8f0",
+        "tbl_hdr_fg": "#0f172a",
+        "tbl_border": "#94a3b8",
+        "tbl_alt_bg": "#f1f5f9",
+        "code_bg": "#e2e8f0",
+        "code_fg": "#0f172a",
+        "hint_fg": "#f1f5f9" if is_dark_win else "#334155",
+        "hint_accent": "#5eead4" if is_dark_win else "#0f766e",
+    }
 
 
 def _resolve_bch_svg_path(plugin_dir: Optional[str | Path] = None) -> Path:
@@ -325,6 +390,40 @@ class GlassBadge(QLabel):
         self.setContentsMargins(8, 3, 8, 3)
 
 
+class WidthClampedScrollArea(QScrollArea):
+    """Vertical-only QScrollArea clamping inner panel width to viewport so docks never clip horizontally."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setWidgetResizable(True)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+
+    def resizeEvent(self, event: Optional[QResizeEvent]) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        inner = self.widget()
+        vp = self.viewport()
+        if inner is not None and vp is not None and vp.width() > 40:
+            inner.setMaximumWidth(vp.width())
+
+
+def make_width_clamped_scroll(panel: QWidget, parent: Optional[QWidget] = None) -> QScrollArea:
+    """Wrap panel in WidthClampedScrollArea and relax child QComboBox/QCheckBox minimum widths."""
+    from qgis.PyQt.QtWidgets import QCheckBox, QComboBox, QLineEdit, QPushButton
+
+    panel.setMinimumWidth(0)
+    for cb in panel.findChildren(QComboBox):
+        cb.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        cb.setMinimumContentsLength(8)
+        cb.setMinimumWidth(0)
+    for w_cls in (QCheckBox, QLineEdit, QPushButton):
+        for child in panel.findChildren(w_cls):
+            child.setMinimumWidth(0)
+    scroll = WidthClampedScrollArea(parent)
+    scroll.setWidget(panel)
+    return scroll
+
+
 __all__ = [
     "BrandRibbonBanner",
     "BrandedProgressBar",
@@ -334,5 +433,8 @@ __all__ = [
     "PLUGIN_GITHUB_URL",
     "ScaledPixmapLabel",
     "StudioShadowPixmapLabel",
+    "WidthClampedScrollArea",
+    "make_width_clamped_scroll",
     "render_svg_to_pixmap",
+    "resolve_panel_theme",
 ]

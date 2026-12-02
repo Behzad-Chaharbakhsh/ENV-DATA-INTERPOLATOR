@@ -4,10 +4,12 @@
 
 from __future__ import annotations
 
+import html
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
 from qgis.core import QgsCoordinateReferenceSystem
+from qgis.PyQt.QtCore import QEvent
 from qgis.PyQt.QtWidgets import (
     QFileDialog,
     QFormLayout,
@@ -15,8 +17,8 @@ from qgis.PyQt.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QPlainTextEdit,
     QPushButton,
+    QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
@@ -24,6 +26,7 @@ from qgis.PyQt.QtWidgets import (
 from ...core.geodesy import detect_projected_epsg
 from ...core.io_handlers import format_utc, load_measures_csv, load_positions_file
 from ...core.models import LonLat, PositionRecord
+from ..widgets.branding import resolve_panel_theme
 
 if TYPE_CHECKING:
     from ..dock_widget import EnvDataInterpolatorDock
@@ -39,6 +42,7 @@ class InputTab(QWidget):
     ) -> None:
         super().__init__(parent)
         self.dock = dock
+        self._last_summary_payload: Optional[dict[str, object]] = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 10, 10, 10)
@@ -50,7 +54,7 @@ class InputTab(QWidget):
 
         self.measures_path_edit = QLineEdit(files_group)
         self.measures_path_edit.setPlaceholderText(
-            "Select environmental measurements CSV (Plume Flow 2, Meteotracker, or generic)..."
+            "Select environmental measurements CSV (Plume Labs Flow / Flow 2 or generic AQ CSV)..."
         )
         self.measures_browse_button = QPushButton("Browse", files_group)
         self.measures_browse_button.clicked.connect(self.browse_measures_csv)
@@ -95,16 +99,16 @@ class InputTab(QWidget):
 
         layout.addWidget(files_group)
 
-        summary_group = QGroupBox("Ingestion && Temporal Coverage Summary", self)
+        summary_group = QGroupBox("Loaded Data Overview && Quality Check", self)
         sum_layout = QVBoxLayout(summary_group)
         self.input_status_label = QLabel("No files loaded yet.", summary_group)
         self.input_status_label.setWordWrap(True)
-        self.input_summary_text = QPlainTextEdit(summary_group)
+        self.input_summary_text = QTextBrowser(summary_group)
         self.input_summary_text.setReadOnly(True)
         self.input_summary_text.setMinimumHeight(175)
         self.input_summary_text.setPlaceholderText(
-            "Load measurement and GNSS files (or click 'Load Sample Data') to inspect schema, "
-            "deduplication, sentinel zero masking, and projected CRS detection."
+            "Load your sensor CSV and GPS positions (or click 'Load Sample Data') to preview "
+            "detected columns, time range, cleaned rows, and automatic regional map CRS."
         )
         sum_layout.addWidget(self.input_status_label)
         sum_layout.addWidget(self.input_summary_text, 1)
@@ -307,6 +311,7 @@ class InputTab(QWidget):
             else "Auto local Transverse Mercator"
         )
         self.dock.map_panel.update_detected_crs_display(crs_label)
+        self.dock.map_panel.apply_detected_crs()
 
         m_span = (
             f"{format_utc(measures[0].timestamp)} -> {format_utc(measures[-1].timestamp)}"
@@ -323,25 +328,76 @@ class InputTab(QWidget):
         )
         self.input_status_label.setText(status_msg)
 
-        lines = [
-            f"Measures Loaded: {len(measures):,} deduplicated "
-            f"(raw: {stats.get('total_measures_raw', len(measures)):,}, "
-            f"duplicates removed: {stats.get('duplicates_removed', 0):,})",
-            f"Sentinel AQI=0 Masked: {stats.get('sentinel_zeros_masked', 0):,} values "
-            f"across {stats.get('sentinel_zero_rows', 0):,} rows",
-            f"Sensor Fields ({len(measure_fields)}): {', '.join(measure_fields[:12])}"
-            + (" ..." if len(measure_fields) > 12 else ""),
-            f"Measures UTC Span: {m_span}",
-            f"Position Fixes Loaded: {len(positions):,}"
-            + (f" (+ {len(aux_pos):,} KML/GPX track vertices)" if aux_pos else ""),
-            f"Positions UTC Span: {p_span}",
-            f"Detected Metric CRS: {crs_label}",
-        ]
-        self.input_summary_text.setPlainText("\n".join(lines))
+        self._last_summary_payload = {
+            "n_meas": len(measures),
+            "n_raw": int(stats.get("total_measures_raw", len(measures))),
+            "n_dups": int(stats.get("duplicates_removed", 0)),
+            "n_sent": int(stats.get("sentinel_zeros_masked", 0)),
+            "fields": list(measure_fields),
+            "m_span": m_span,
+            "n_pos": len(positions),
+            "n_aux": len(aux_pos),
+            "p_span": p_span,
+            "crs_label": crs_label,
+        }
+        self._render_input_summary_html()
         return True
+
+    def _render_input_summary_html(self) -> None:
+        if self._last_summary_payload is None:
+            self.input_summary_text.clear()
+            return
+        p = self._last_summary_payload
+        t = resolve_panel_theme(self.input_summary_text, use_base_role=True)
+        bdr = t["tbl_border"]
+        font_stack = "'Segoe UI', Inter, Calibri, 'DejaVu Sans', sans-serif"
+        td_k = f"padding:3px 6px; border:1px solid {bdr}; font-weight:bold; width:30%; font-size:8pt;"
+        td_v = f"padding:3px 6px; border:1px solid {bdr}; font-size:8pt;"
+        flds = list(p["fields"])  # type: ignore[arg-type]
+        fld_txt = html.escape(", ".join(flds[:12]) + (" ..." if len(flds) > 12 else ""))
+        n_aux_val = int(p["n_aux"])  # type: ignore[call-overload]
+        aux_txt = f" (+ {n_aux_val:,} reference KML/GPX pts)" if n_aux_val > 0 else ""
+        self.input_summary_text.setHtml(
+            f"<div style=\"font-family:{font_stack}; font-size:8pt; "
+            f"line-height:1.32; color:{t['text']};\">"
+            f"<div style='background-color:{t['banner_bg']}; color:{t['banner_fg']}; "
+            "padding:5px 8px; border-radius:5px; margin-bottom:6px;'>"
+            f"<b style='font-size:8.5pt;'>&#10003; Ready: {p['n_meas']:,} Sensor Readings &amp; "
+            f"{p['n_pos']:,} GPS Points Loaded</b></div>"
+            "<table width='100%' cellspacing='0' cellpadding='0' style='border-collapse:collapse;'>"
+            f"<tr><td style='{td_k}'>Sensor CSV</td>"
+            f"<td style='{td_v}'><b>{p['n_meas']:,}</b> valid rows "
+            f"<span style='color:{t['muted']};'>(from {p['n_raw']:,}; "
+            f"{p['n_dups']:,} dupes &amp; {p['n_sent']:,} warm-up <code>AQI=0</code> cleaned)</span></td></tr>"
+            f"<tr style='background-color:{t['tbl_alt_bg']};'>"
+            f"<td style='{td_k}'>Columns ({len(flds)})</td>"
+            f"<td style='{td_v}'>{fld_txt}</td></tr>"
+            f"<tr><td style='{td_k}'>Sensor Window</td>"
+            f"<td style='{td_v}'>{html.escape(str(p['m_span']))} "
+            f"<span style='color:{t['muted']};'>(UTC)</span></td></tr>"
+            f"<tr style='background-color:{t['tbl_alt_bg']};'>"
+            f"<td style='{td_k}'>GPS Stream</td>"
+            f"<td style='{td_v}'><b>{p['n_pos']:,}</b> fixes{html.escape(aux_txt)}<br/>"
+            f"<span style='color:{t['muted']}; font-size:7.5pt;'>{html.escape(str(p['p_span']))} (UTC)</span></td></tr>"
+            f"<tr><td style='{td_k}'>Regional CRS</td>"
+            f"<td style='{td_v}'><b>{html.escape(str(p['crs_label']))}</b></td></tr>"
+            "</table>"
+            f"<div style='margin-top:5px; font-size:7.8pt; color:{t['h3']};'>"
+            "<b>Next:</b> Open <b>Merge</b> tab &rarr; click <b>Run Merge</b>.</div></div>"
+        )
+
+    def changeEvent(self, event: Optional[QEvent]) -> None:  # noqa: N802
+        """Re-style InputTab summary table when QGIS UI theme changes."""
+        super().changeEvent(event)
+        if event is not None and event.type() in (
+            QEvent.Type.PaletteChange,
+            QEvent.Type.StyleChange,
+        ):
+            self._render_input_summary_html()
 
     def reset_inputs(self) -> None:
         """Clear transient path inputs and reset summary widgets."""
+        self._last_summary_payload = None
         self.measures_path_edit.clear()
         self.positions_path_edit.clear()
         self.kml_path_edit.clear()

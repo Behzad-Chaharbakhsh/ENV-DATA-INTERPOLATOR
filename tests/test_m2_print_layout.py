@@ -239,9 +239,12 @@ def test_layout_anatomy_zero_cropping_legend_pruning_and_cv_card(tmp_path: Path)
             cell_size_m=45.0,
         )
 
-        # Compute union extent across ALL bundle layers
+        # Compute union extent across visible bundle layers (uncertainty_layer hidden by default)
+        visible_bundle_layers = [
+            lyr for lyr in bundle.all_layers() if lyr is not bundle.uncertainty_layer
+        ]
         union_ext: QgsRectangle | None = None
-        for lyr in bundle.all_layers():
+        for lyr in visible_bundle_layers:
             if union_ext is None:
                 union_ext = QgsRectangle(lyr.extent())
             else:
@@ -292,12 +295,14 @@ def test_layout_anatomy_zero_cropping_legend_pruning_and_cv_card(tmp_path: Path)
         linked_pics = [p for p in pictures if p.linkedMap() == map_item]
         assert len(linked_pics) == 1
 
-        # Legend excludes web basemaps and unrelated layers while preserving points_layer.name()
+        # Legend excludes web basemaps, unrelated layers, and default-hidden uncertainty ellipses
         legend = legends[0]
         assert legend.autoUpdateModel() is False
         legend_layer_ids = set(legend.model().rootGroup().findLayerIds())
-        bundle_ids = {lyr.id() for lyr in bundle.all_layers()}
-        assert legend_layer_ids == bundle_ids
+        visible_bundle_ids = {lyr.id() for lyr in visible_bundle_layers}
+        assert legend_layer_ids == visible_bundle_ids
+        assert bundle.uncertainty_layer is not None
+        assert bundle.uncertainty_layer.id() not in legend_layer_ids
         assert unrelated.id() not in legend_layer_ids
         assert bundle.points_layer.name() == "Sensor Measurements"
 
@@ -571,6 +576,7 @@ def test_unclipped_multicolumn_legend_long_pollutant_and_25d_pure_vector_svg(tmp
             surface_mode="columns_25d",
             target_field=long_col,
             cell_size_m=35.0,
+            show_uncertainty=True,
         )
         apply_publication_symbology(
             bundle=bundle,
@@ -1051,7 +1057,9 @@ def test_antimeridian_projected_utm60s_and_pdc_mercator_extent_no_blowup() -> No
             dst_crs = QgsCoordinateReferenceSystem(epsg_code)
             assert dst_crs.isValid()
             proj.setCrs(dst_crs)
-            bundle = build_trajectory_layers(res_fiji, proj, surface_mode="hex_grid")
+            bundle = build_trajectory_layers(
+                res_fiji, proj, surface_mode="hex_grid", show_uncertainty=True
+            )
 
             # Also append a genuine MultiPolygon straddling +180 and -180 inside uncertainty_layer
             assert bundle.uncertainty_layer is not None

@@ -4,11 +4,13 @@
 
 from __future__ import annotations
 
+import html
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
 from qgis.core import Qgis, QgsProject, QgsVectorLayer, QgsWkbTypes
 from qgis.PyQt import sip
+from qgis.PyQt.QtCore import QEvent
 from qgis.PyQt.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -19,8 +21,8 @@ from qgis.PyQt.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QPlainTextEdit,
     QPushButton,
+    QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
@@ -34,7 +36,7 @@ from ...core.tasks import (
     safe_qsettings_float,
     safe_qsettings_str,
 )
-from ..widgets.branding import BrandedProgressBar
+from ..widgets.branding import BrandedProgressBar, resolve_panel_theme
 
 if TYPE_CHECKING:
     from ..dock_widget import EnvDataInterpolatorDock
@@ -47,6 +49,12 @@ INTERPOLATION_METHOD_ITEMS: tuple[tuple[str, str], ...] = (
     ("Adaptive Kalman-RTS Smoother", "kalman_rts"),
     ("Urban Rapid-Transit Corridor", "corridor_metro"),
     ("Metric Linear Baseline", "linear_baseline"),
+)
+
+GEOJSON_EXPORT_ITEMS: tuple[tuple[str, str], ...] = (
+    ("GeoJSON: Sensor Points", "points"),
+    ("GeoJSON: Street Routes", "routes"),
+    ("GeoJSON: Uncertainty Zones", "uncertainty"),
 )
 
 _GENERATED_GROUP_MARKERS: tuple[str, ...] = (
@@ -74,9 +82,17 @@ class MergeTab(QWidget):
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(10)
 
-        engine_group = QGroupBox("Spatio-Temporal Reconstruction Parameters", self)
+        engine_group = QGroupBox("Smart Spatio-Temporal Reconstruction", self)
         form = QFormLayout(engine_group)
         form.setSpacing(7)
+
+        self.smart_autopilot_check = QCheckBox(
+            "Smart AutoPilot (Recommended)",
+            engine_group,
+        )
+        self.smart_autopilot_check.setChecked(True)
+        self.smart_autopilot_hint = QLabel(engine_group)
+        self.smart_autopilot_hint.setWordWrap(True)
 
         self.interpolation_method_combo = QComboBox(engine_group)
         for label, code in INTERPOLATION_METHOD_ITEMS:
@@ -91,7 +107,12 @@ class MergeTab(QWidget):
         road_row.addWidget(self.road_layer_combo, 1)
         road_row.addWidget(self.refresh_road_layers_button, 0)
 
-        self.exact_match_seconds_spin = QDoubleSpinBox(engine_group)
+        self.manual_thresholds_widget = QWidget(engine_group)
+        m_form = QFormLayout(self.manual_thresholds_widget)
+        m_form.setContentsMargins(0, 0, 0, 0)
+        m_form.setSpacing(6)
+
+        self.exact_match_seconds_spin = QDoubleSpinBox(self.manual_thresholds_widget)
         self.exact_match_seconds_spin.setRange(0.5, 3600.0)
         self.exact_match_seconds_spin.setDecimals(1)
         self.exact_match_seconds_spin.setSingleStep(1.0)
@@ -99,7 +120,7 @@ class MergeTab(QWidget):
         self.exact_match_seconds_spin.setValue(5.0)
         self.nearest_seconds_spin = self.exact_match_seconds_spin
 
-        self.dwell_radius_spin = QDoubleSpinBox(engine_group)
+        self.dwell_radius_spin = QDoubleSpinBox(self.manual_thresholds_widget)
         self.dwell_radius_spin.setRange(5.0, 500.0)
         self.dwell_radius_spin.setDecimals(1)
         self.dwell_radius_spin.setSingleStep(5.0)
@@ -107,7 +128,7 @@ class MergeTab(QWidget):
         self.dwell_radius_spin.setValue(30.0)
         self.stationary_radius_spin = self.dwell_radius_spin
 
-        self.dwell_min_seconds_spin = QDoubleSpinBox(engine_group)
+        self.dwell_min_seconds_spin = QDoubleSpinBox(self.manual_thresholds_widget)
         self.dwell_min_seconds_spin.setRange(10.0, 14400.0)
         self.dwell_min_seconds_spin.setDecimals(1)
         self.dwell_min_seconds_spin.setSingleStep(30.0)
@@ -115,14 +136,14 @@ class MergeTab(QWidget):
         self.dwell_min_seconds_spin.setValue(180.0)
         self.stationary_minutes_spin = self.dwell_min_seconds_spin
 
-        self.max_dwell_gap_seconds_spin = QDoubleSpinBox(engine_group)
+        self.max_dwell_gap_seconds_spin = QDoubleSpinBox(self.manual_thresholds_widget)
         self.max_dwell_gap_seconds_spin.setRange(60.0, 86400.0)
         self.max_dwell_gap_seconds_spin.setDecimals(0)
         self.max_dwell_gap_seconds_spin.setSingleStep(300.0)
         self.max_dwell_gap_seconds_spin.setSuffix(" s")
         self.max_dwell_gap_seconds_spin.setValue(3600.0)
 
-        self.max_interpolation_gap_seconds_spin = QDoubleSpinBox(engine_group)
+        self.max_interpolation_gap_seconds_spin = QDoubleSpinBox(self.manual_thresholds_widget)
         self.max_interpolation_gap_seconds_spin.setRange(30.0, 14400.0)
         self.max_interpolation_gap_seconds_spin.setDecimals(0)
         self.max_interpolation_gap_seconds_spin.setSingleStep(60.0)
@@ -130,45 +151,60 @@ class MergeTab(QWidget):
         self.max_interpolation_gap_seconds_spin.setValue(1800.0)
         self.max_gap_minutes_spin = self.max_interpolation_gap_seconds_spin
 
+        m_form.addRow("Exact Match Window:", self.exact_match_seconds_spin)
+        m_form.addRow("Stay-Point Radius:", self.dwell_radius_spin)
+        m_form.addRow("Min Stay Duration:", self.dwell_min_seconds_spin)
+        m_form.addRow("Max Dwell Hold Gap:", self.max_dwell_gap_seconds_spin)
+        m_form.addRow("Max Transit Interp Gap:", self.max_interpolation_gap_seconds_spin)
+        self.manual_thresholds_widget.setVisible(False)
+        self.smart_autopilot_check.toggled.connect(self._on_smart_autopilot_toggled)
+
         self.enable_spike_filter_check = QCheckBox(
-            "Enable iterative GNSS multipath && cell ping-pong spike filter", engine_group
+            "Filter GNSS multipath && ping-pong spikes", engine_group
         )
         self.enable_spike_filter_check.setChecked(True)
 
         self.mask_sentinel_zeros_check = QCheckBox(
-            "Mask sensor firmware sentinel AQI=0 on missing PM rows", engine_group
+            "Mask sentinel AQI=0 on missing PM rows", engine_group
         )
         self.mask_sentinel_zeros_check.setChecked(True)
 
-        form.addRow("Reconstruction Method:", self.interpolation_method_combo)
-        form.addRow("Local Road Network:", road_row)
-        form.addRow("Exact Match Window:", self.exact_match_seconds_spin)
-        form.addRow("Stay-Point Radius:", self.dwell_radius_spin)
-        form.addRow("Min Stay Duration:", self.dwell_min_seconds_spin)
-        form.addRow("Max Dwell Hold Gap:", self.max_dwell_gap_seconds_spin)
-        form.addRow("Max Transit Interp Gap:", self.max_interpolation_gap_seconds_spin)
+        form.addRow("Mode:", self.smart_autopilot_check)
+        form.addRow(self.smart_autopilot_hint)
+        form.addRow("Method:", self.interpolation_method_combo)
+        form.addRow("Road Layer:", road_row)
+        form.addRow(self.manual_thresholds_widget)
         form.addRow("", self.enable_spike_filter_check)
         form.addRow("", self.mask_sentinel_zeros_check)
         layout.addWidget(engine_group)
 
-        routing_group = QGroupBox("Network Routing && Long-Gap Behavior", self)
+        routing_group = QGroupBox("Street Network Routing && Long-Gap Behavior", self)
         r_form = QFormLayout(routing_group)
         self.routing_combo = QComboBox(routing_group)
         self.routing_combo.addItems(
-            ["Disabled", "Local QGIS Road Layer", "Online OSRM Service"]
+            [
+                "Auto OpenStreetMap Streets (Recommended)",
+                "Local QGIS Road Layer",
+                "Online OSRM Service",
+                "Disabled",
+            ]
         )
+        for cmb in (
+            self.interpolation_method_combo,
+            self.road_layer_combo,
+            self.routing_combo,
+        ):
+            cmb.setSizeAdjustPolicy(
+                QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+            )
+            cmb.setMinimumContentsLength(16)
         self.osrm_url_edit = QLineEdit(routing_group)
-        self.osrm_url_edit.setPlaceholderText("https://routing.openstreetmap.de (opt-in)")
+        self.osrm_url_edit.setPlaceholderText("https://routing.openstreetmap.de (Online OSRM only)")
         self.linear_fallback_check = QCheckBox(
-            "Allow coarse anchor hold across unbridgeable long gaps", routing_group
+            "Hold nearest anchor across unbridgeable gaps", routing_group
         )
         self.linear_fallback_check.setChecked(False)
-        self.osrm_privacy_label = QLabel(
-            "<small style='color:#64748b;'>Privacy note: Online OSRM sends trajectory anchor "
-            "coordinates to the configured server. Use <b>Local QGIS Road Layer</b> for 100% "
-            "offline local processing.</small>",
-            routing_group,
-        )
+        self.osrm_privacy_label = QLabel(routing_group)
         self.osrm_privacy_label.setWordWrap(True)
         r_form.addRow("Routing Mode:", self.routing_combo)
         r_form.addRow("OSRM Endpoint:", self.osrm_url_edit)
@@ -176,14 +212,22 @@ class MergeTab(QWidget):
         r_form.addRow("", self.linear_fallback_check)
         layout.addWidget(routing_group)
 
-        run_group = QGroupBox("Execution, Cross-Validation && Data Export", self)
+        run_group = QGroupBox("Execution, Results Summary && File Export", self)
         run_layout = QVBoxLayout(run_group)
 
         exec_row = QHBoxLayout()
         self.run_merge_button = QPushButton("Run Merge", run_group)
+        self.run_merge_button.setToolTip(
+            "Reconstructs all sensor points, street routes, stay hubs, and uncertainty zones "
+            "together in a single pass."
+        )
         self.cancel_task_button = QPushButton("Cancel", run_group)
         self.cancel_task_button.setEnabled(False)
         self.run_cv_button = QPushButton("Run Cross-Validation", run_group)
+        self.run_cv_button.setToolTip(
+            "Optional scientific accuracy check: hides real GPS points and measures how "
+            "accurately each method reconstructs them."
+        )
         self.run_merge_button.clicked.connect(lambda _checked=False: self.dock._run_merge())
         self.cancel_task_button.clicked.connect(
             lambda _checked=False: self.dock.cancel_active_task()
@@ -196,37 +240,55 @@ class MergeTab(QWidget):
         exec_row.addWidget(self.run_cv_button)
         run_layout.addLayout(exec_row)
 
-        exp_row = QHBoxLayout()
-        self.export_csv_button = QPushButton("Export CSV", run_group)
-        self.export_csv_button.setEnabled(False)
-        self.geojson_kind_combo = QComboBox(run_group)
-        self.geojson_kind_combo.addItems(["points", "routes", "uncertainty"])
-        self.export_geojson_button = QPushButton("Export GeoJSON", run_group)
-        self.export_geojson_button.setEnabled(False)
-        self.export_csv_button.clicked.connect(self.export_csv)
-        self.export_geojson_button.clicked.connect(self.export_geojson)
-        exp_row.addWidget(self.export_csv_button)
-        exp_row.addWidget(self.geojson_kind_combo)
-        exp_row.addWidget(self.export_geojson_button)
-        run_layout.addLayout(exp_row)
-
         self.merge_progress_bar = BrandedProgressBar(self.dock.plugin_dir, run_group)
         self.merge_status_label = QLabel("Ready to reconstruct trajectory.", run_group)
         self.merge_status_label.setWordWrap(True)
-        self.merge_summary_text = QPlainTextEdit(run_group)
+        self.merge_status_label.setMinimumHeight(20)
+        self.merge_status_label.setContentsMargins(1, 1, 1, 2)
+        self.merge_summary_text = QTextBrowser(run_group)
         self.merge_summary_text.setReadOnly(True)
-        self.merge_summary_text.setMinimumHeight(155)
+        self.merge_summary_text.setMinimumHeight(240)
         self.merge_summary_text.setPlaceholderText(
-            "Diagnostics, regime/method counts, conformal 95% uncertainty quantiles, and "
-            "holdout cross-validation benchmarks appear here."
+            "Click 'Run Merge' to clean your data, reconstruct missing GPS locations, "
+            "and view a compact before/after summary card here."
         )
+        run_layout.setSpacing(6)
         run_layout.addWidget(self.merge_progress_bar)
         run_layout.addWidget(self.merge_status_label)
         run_layout.addWidget(self.merge_summary_text, 1)
+
+        exp_row = QHBoxLayout()
+        self.export_csv_button = QPushButton("Export CSV", run_group)
+        self.export_csv_button.setEnabled(False)
+        self.export_csv_button.setToolTip("Save the complete reconstructed sensor table as a CSV file.")
+        self.geojson_kind_combo = QComboBox(run_group)
+        for label, code in GEOJSON_EXPORT_ITEMS:
+            self.geojson_kind_combo.addItem(label, code)
+        self.geojson_kind_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.geojson_kind_combo.setMinimumContentsLength(14)
+        self.geojson_kind_combo.setToolTip(
+            "Run Merge already computes everything in one pass. Because a single .geojson file "
+            "can only store one geometry type, choose here whether to save Points, Routes, or "
+            "Uncertainty Zones when clicking 'Export GeoJSON'."
+        )
+        self.export_geojson_button = QPushButton("Export GeoJSON", run_group)
+        self.export_geojson_button.setEnabled(False)
+        self.export_geojson_button.setToolTip(
+            "Save the geometry layer selected on the left into a .geojson file."
+        )
+        self.export_csv_button.clicked.connect(self.export_csv)
+        self.export_geojson_button.clicked.connect(self.export_geojson)
+        exp_row.addWidget(self.export_csv_button)
+        exp_row.addWidget(self.geojson_kind_combo, 1)
+        exp_row.addWidget(self.export_geojson_button)
+        run_layout.addLayout(exp_row)
         layout.addWidget(run_group, 1)
 
         self._custom_road_layer: Optional[QgsVectorLayer] = None
         self.refresh_road_layers()
+        self.refresh_theme_styles()
 
     def refresh_road_layers(self, exclude_id: Optional[str] = None) -> None:
         """Populate road_layer_combo with live Line QgsVectorLayer instances in QgsProject."""
@@ -316,8 +378,13 @@ class MergeTab(QWidget):
         if txt_idx >= 0:
             self.interpolation_method_combo.setCurrentIndex(txt_idx)
 
+    def _on_smart_autopilot_toggled(self, checked: bool) -> None:
+        """Show manual threshold spinboxes only when Smart AutoPilot is unchecked."""
+        self.manual_thresholds_widget.setVisible(not bool(checked))
+        self.smart_autopilot_hint.setVisible(bool(checked))
+
     def build_engine_options(self) -> EngineOptions:
-        """Build EngineOptions from current MergeTab controls with strict OSRM opt-in hygiene."""
+        """Build EngineOptions from current MergeTab controls with Smart AutoPilot & Auto OSM routing."""
         method = self.selected_interpolation_method()
         road_lyr = self.selected_road_layer()
         routing_mode = self.routing_combo.currentText().strip()
@@ -332,8 +399,12 @@ class MergeTab(QWidget):
         if method == "online_osrm_network" and not effective_osrm:
             effective_osrm = "https://routing.openstreetmap.de"
 
+        auto_osm = (routing_mode == "Auto OpenStreetMap Streets (Recommended)") and (
+            road_lyr is None
+        )
         prefer_network = bool(
-            road_lyr is not None
+            auto_osm
+            or road_lyr is not None
             or method in {"offline_hmm_network", "online_osrm_network"}
             or (routing_mode == "Local QGIS Road Layer" and road_lyr is not None)
             or bool(effective_osrm)
@@ -351,7 +422,35 @@ class MergeTab(QWidget):
             deduplicate_measures=True,
             prefer_network=prefer_network,
             osrm_base_url=effective_osrm,
+            smart_autopilot=bool(self.smart_autopilot_check.isChecked()),
+            auto_fetch_osm_streets=bool(auto_osm),
         )
+
+    def refresh_theme_styles(self) -> None:
+        """Apply high-contrast theme colors to MergeTab helper labels and summary card."""
+        win_t = resolve_panel_theme(self, use_base_role=False)
+        self.smart_autopilot_hint.setText(
+            f"<small style='color:{win_t['hint_accent']};'>Automatically detects sensor cadence, "
+            "holds multi-hour stationary stays, and hides advanced numeric settings. "
+            "Uncheck for manual tuning.</small>"
+        )
+        self.osrm_privacy_label.setText(
+            f"<small style='color:{win_t['hint_fg']};'><b>Auto OpenStreetMap Streets</b> downloads "
+            "and caches public street geometry for your study area so interpolated points follow "
+            "real sidewalks/streets and never fall inside buildings. Use <b>Local QGIS Road Layer</b> "
+            "or <b>Disabled</b> for 100% offline operation.</small>"
+        )
+        if self.dock.merge_result is not None or self.dock.cv_report is not None:
+            self.render_summary(self.dock.merge_result, self.dock.cv_report)
+
+    def changeEvent(self, event: Optional[QEvent]) -> None:  # noqa: N802
+        """Re-style helper hints and summary table when QGIS UI theme changes."""
+        super().changeEvent(event)
+        if event is not None and event.type() in (
+            QEvent.Type.PaletteChange,
+            QEvent.Type.StyleChange,
+        ):
+            self.refresh_theme_styles()
 
     def set_busy_state(self, busy: bool, status_text: str = "") -> None:
         """Toggle Run / Cancel button enablement while a background QgsTask is active."""
@@ -370,34 +469,254 @@ class MergeTab(QWidget):
         result: Optional[MergeResult],
         cv_report: Optional[ValidationReport],
     ) -> str:
-        """Render concise human-readable diagnostics && cross-validation summary text."""
+        """Render concise plain-text diagnostics & cross-validation summary."""
         parts: list[str] = []
         if result is not None:
             d = result.diagnostics
+            pct = 100.0 * float(d.resolved_count) / float(max(1, d.total_measures_dedup))
             parts.extend(
                 [
-                    f"Total Measures (dedup): {d.total_measures_dedup:,} "
-                    f"(raw: {d.total_measures_raw:,}, sentinel masked: {d.sentinel_zeros_masked:,})",
-                    f"GNSS Anchors: {d.clean_positions_used:,} clean / {d.total_positions_raw:,} raw "
-                    f"({d.multipath_outliers_flagged:,} multipath spikes filtered, "
-                    f"{d.dwell_clusters_found:,} stay-point clusters)",
-                    f"Trajectory Resolution: {d.resolved_count:,} resolved "
-                    f"({d.interpolated_count:,} transit-interpolated), "
-                    f"{d.unresolved_count:,} unresolved long-gap rows",
-                    f"Segments Built: {len(result.segments):,}",
-                    "Regimes: "
-                    + ", ".join(f"{k}={v}" for k, v in sorted(d.regime_counts.items())),
-                    "Methods: "
-                    + ", ".join(f"{k}={v}" for k, v in sorted(d.method_counts.items())),
+                    f"Mapped Sensor Readings: {d.resolved_count:,} / {d.total_measures_dedup:,} ({pct:.1f}%)",
+                    f"Input Cleaning: {d.duplicates_removed:,} duplicates removed, "
+                    f"{d.sentinel_zeros_masked:,} warm-up AQI=0 errors cleaned",
+                    f"Phone GPS Fixes: {d.clean_positions_used:,} clean / {d.total_positions_raw:,} raw "
+                    f"({d.multipath_outliers_flagged:,} noisy GPS jumps removed)",
+                    f"Location Breakdown: direct_match={d.regime_counts.get('exact_match', 0):,}, "
+                    f"stationary_stays={d.regime_counts.get('dwell_hold', 0):,} "
+                    f"({d.dwell_clusters_found:,} spots), "
+                    f"street_route_estimated={d.regime_counts.get('transit_interpolated', 0):,}, "
+                    f"unassigned_gaps={d.unresolved_count:,}",
                 ]
             )
             if d.detected_projected_epsg is not None:
-                parts.append(f"Metric Projection: EPSG:{d.detected_projected_epsg}")
+                parts.append(f"Map Projection (CRS): EPSG:{d.detected_projected_epsg}")
         if cv_report is not None:
             parts.append("")
             parts.append("--- Spatial Cross-Validation Benchmark ---")
             parts.append(cv_report.summary_text)
         return "\n".join(parts)
+
+    @staticmethod
+    def _friendly_cv_method_name(method_code: str) -> str:
+        mapping = {
+            "auto_hybrid": "Smart Hybrid",
+            "turn_damped_pchip": "Smooth Curve (PCHIP)",
+            "kalman_rts": "Kalman-RTS Smoother",
+            "offline_hmm_network": "Street Network (HMM)",
+            "online_osrm_network": "OSRM Street Routing",
+            "linear_metric": "Straight-Line Linear",
+            "linear_baseline": "Straight-Line Linear",
+            "legacy_nearest": "Basic Nearest Match",
+        }
+        return mapping.get(str(method_code).strip(), str(method_code))
+
+    @staticmethod
+    def _friendly_holdout_label(mode_code: str) -> str:
+        raw = str(mode_code).strip().lower()
+        if raw == "loocv":
+            return "Single-Point"
+        if raw.startswith("block_"):
+            return f"{raw.replace('block_', '')} Gap"
+        return mode_code
+
+    def _build_cv_card_html(
+        self,
+        cv_report: ValidationReport,
+        t: dict[str, str],
+    ) -> str:
+        bdr = t["tbl_border"]
+        th_s = (
+            f"background-color:{t['tbl_hdr_bg']}; color:{t['tbl_hdr_fg']}; "
+            f"padding:3px 5px; border:1px solid {bdr}; font-size:7.5pt; text-align:left;"
+        )
+        th_r = (
+            f"background-color:{t['tbl_hdr_bg']}; color:{t['tbl_hdr_fg']}; "
+            f"padding:3px 5px; border:1px solid {bdr}; font-size:7.5pt; text-align:right;"
+        )
+        best_label = html.escape(self._friendly_cv_method_name(cv_report.best_method))
+        imp_pct = 0.0
+        if cv_report.legacy_median_error_m > 1e-6:
+            imp_pct = (
+                100.0
+                * (cv_report.legacy_median_error_m - cv_report.best_median_error_m)
+                / cv_report.legacy_median_error_m
+            )
+        imp_txt = (
+            f"<b>{imp_pct:+.0f}%</b> error vs. basic nearest match ({cv_report.legacy_median_error_m:.1f} m)"
+            if cv_report.legacy_median_error_m > 1e-6
+            else f"RMSE: {cv_report.best_rmse_m:.1f} m"
+        )
+
+        # Pick concise representative rows (prefer LOOCV rows first, up to 5 rows)
+        loocv_rows = [m for m in cv_report.metrics if m.holdout_mode == "loocv"]
+        disp_metrics = loocv_rows[:5] if loocv_rows else list(cv_report.metrics[:5])
+        row_html: list[str] = []
+        for idx, m in enumerate(disp_metrics):
+            is_best = m.method == cv_report.best_method and (
+                not loocv_rows or m.holdout_mode == "loocv"
+            )
+            bg = f"background-color:{t['tbl_alt_bg']};" if idx % 2 == 1 else ""
+            star = "&#9733; " if is_best else ""
+            m_lbl = html.escape(self._friendly_cv_method_name(m.method))
+            h_lbl = html.escape(self._friendly_holdout_label(m.holdout_mode))
+            cov_pct = 100.0 * float(m.empirical_coverage_95)
+            td_base = f"padding:2px 5px; border:1px solid {bdr}; font-size:7.5pt;"
+            row_html.append(
+                f"<tr style='{bg}'>"
+                f"<td style='{td_base}'><b>{star}{m_lbl}</b></td>"
+                f"<td style='{td_base} color:{t['muted']};'>{h_lbl}</td>"
+                f"<td style='{td_base} text-align:right;'><b>{m.median_error_m:.1f} m</b></td>"
+                f"<td style='{td_base} text-align:right;'>{cov_pct:.0f}%</td></tr>"
+            )
+        table_block = (
+            "<table width='100%' cellspacing='0' cellpadding='0' "
+            "style='border-collapse:collapse; margin-top:4px;'>"
+            f"<tr><th style='{th_s}'>Method</th><th style='{th_s}'>Holdout</th>"
+            f"<th style='{th_r}'>Typical Error</th><th style='{th_r}'>95% Zone</th></tr>"
+            f"{''.join(row_html)}</table>"
+            if row_html
+            else ""
+        )
+        return (
+            f"<div style='border:1px solid {t['h3']}; background-color:{t['tbl_alt_bg']}; "
+            "padding:6px 8px; border-radius:5px; margin-bottom:7px;'>"
+            f"<div style='color:{t['h3']}; font-weight:bold; font-size:8.5pt;'>"
+            f"&#10003; Accuracy Check (Cross-Validation) &mdash; Best: {best_label} "
+            f"({cv_report.best_median_error_m:.1f} m typical error)</div>"
+            f"<div style='color:{t['muted']}; font-size:7.5pt; margin-top:2px;'>"
+            "<b>What this did:</b> Temporarily hid real GPS points from your track, asked each "
+            "method to re-estimate them, and measured the distance to your true GPS fixes "
+            f"({imp_txt}). <i>95% Zone</i> shows how often the true location fell inside our "
+            "predicted 95% uncertainty ellipse (target &approx; 95%).</div>"
+            f"{table_block}</div>"
+        )
+
+    def format_diagnostics_html(
+        self,
+        result: Optional[MergeResult],
+        cv_report: Optional[ValidationReport],
+    ) -> str:
+        """Render compact, modern dashboard summary card & tables sized cleanly for High-DPI."""
+        t = resolve_panel_theme(self.merge_summary_text, use_base_role=True)
+        bdr = t["tbl_border"]
+        font_stack = "'Segoe UI', Inter, Calibri, 'DejaVu Sans', sans-serif"
+        th_style = (
+            f"background-color:{t['tbl_hdr_bg']}; color:{t['tbl_hdr_fg']}; "
+            f"padding:3px 6px; border:1px solid {bdr}; text-align:left; font-size:7.5pt;"
+        )
+        td_l = f"padding:3px 6px; border:1px solid {bdr}; font-size:8pt;"
+        td_r = (
+            f"padding:3px 6px; border:1px solid {bdr}; text-align:right; "
+            "font-weight:bold; font-size:8pt; white-space:nowrap;"
+        )
+
+        blocks: list[str] = [
+            f"<div style=\"font-family:{font_stack}; font-size:8pt; "
+            f"line-height:1.32; color:{t['text']};\">"
+        ]
+
+        # Put Cross-Validation card FIRST at the top so the user sees it immediately!
+        if cv_report is not None:
+            blocks.append(self._build_cv_card_html(cv_report, t))
+
+        if result is not None:
+            d = result.diagnostics
+            total_m = max(1, d.total_measures_dedup)
+            pct = 100.0 * float(d.resolved_count) / float(total_m)
+            exact_n = d.regime_counts.get("exact_match", 0)
+            dwell_n = d.regime_counts.get("dwell_hold", 0)
+            transit_n = d.regime_counts.get("transit_interpolated", 0)
+            bound_n = d.regime_counts.get("boundary_hold", 0)
+            crs_txt = (
+                f"EPSG:{d.detected_projected_epsg}"
+                if d.detected_projected_epsg is not None
+                else "Auto Local Metric"
+            )
+            blocks.append(
+                f"<div style='background-color:{t['banner_bg']}; color:{t['banner_fg']}; "
+                "padding:5px 8px; border-radius:5px; margin-bottom:6px;'>"
+                f"<b style='font-size:8.5pt;'>&#10003; Mapped {d.resolved_count:,} of "
+                f"{d.total_measures_dedup:,} Sensor Readings ({pct:.1f}% Coverage)</b><br/>"
+                f"<span style='color:{t['banner_sub']}; font-size:7.5pt;'>"
+                f"Regional CRS: <b>{crs_txt}</b> &middot; "
+                f"Stay Spots: <b>{d.dwell_clusters_found:,}</b> &middot; "
+                f"Street Segments: <b>{len(result.segments):,}</b></span></div>"
+            )
+
+            # Table 1: Input Data & Automatic Quality Cleaning
+            blocks.append(
+                f"<div style='margin:4px 0 2px 0; color:{t['h4']}; "
+                "font-weight:bold; font-size:8pt;'>"
+                "1. Input Data &amp; Automatic Quality Cleaning</div>"
+                "<table width='100%' cellspacing='0' cellpadding='0' style='border-collapse:collapse;'>"
+                f"<tr><th style='{th_style}'>Source</th><th style='{th_style}'>Summary</th></tr>"
+                f"<tr><td style='{td_l}; width:24%;'><b>Sensor CSV</b></td>"
+                f"<td style='{td_l}'><b>{d.total_measures_dedup:,}</b> valid rows "
+                f"<span style='color:{t['muted']};'>(from {d.total_measures_raw:,}; "
+                f"{d.duplicates_removed:,} dupes &amp; {d.sentinel_zeros_masked:,} warm-up "
+                "<code>AQI=0</code> cleaned)</span></td></tr>"
+                f"<tr style='background-color:{t['tbl_alt_bg']};'>"
+                f"<td style='{td_l}'><b>Phone GPS</b></td>"
+                f"<td style='{td_l}'><b>{d.clean_positions_used:,}</b> clean points "
+                f"<span style='color:{t['muted']};'>(from {d.total_positions_raw:,}; "
+                f"{d.multipath_outliers_flagged:,} noisy jumps removed)</span></td></tr></table>"
+            )
+
+            # Table 2: How Sensor Locations Were Reconstructed
+            extra_bound_row = (
+                f"<tr><td style='{td_l}'><b>Held at Nearest Anchor</b> "
+                f"<span style='color:{t['muted']}; font-size:7.5pt;'>(coarse gap hold)</span></td>"
+                f"<td style='{td_r}'>{bound_n:,}</td></tr>"
+                if bound_n > 0
+                else ""
+            )
+            blocks.append(
+                f"<div style='margin:6px 0 2px 0; color:{t['h4']}; "
+                "font-weight:bold; font-size:8pt;'>"
+                "2. How Sensor Locations Were Reconstructed</div>"
+                "<table width='100%' cellspacing='0' cellpadding='0' style='border-collapse:collapse;'>"
+                f"<tr><th style='{th_style}'>Reconstruction Type</th>"
+                f"<th style='{th_style}; text-align:right;'>Rows</th></tr>"
+                f"<tr><td style='{td_l}'><b>Direct GPS Match</b> "
+                f"<span style='color:{t['muted']}; font-size:7.5pt;'>(co-recorded)</span></td>"
+                f"<td style='{td_r}'>{exact_n:,}</td></tr>"
+                f"<tr style='background-color:{t['tbl_alt_bg']};'>"
+                f"<td style='{td_l}'><b>Stationary Stay Spots</b> "
+                f"<span style='color:{t['muted']}; font-size:7.5pt;'>({d.dwell_clusters_found:,} "
+                "indoor/desk stays)</span></td>"
+                f"<td style='{td_r}'>{dwell_n:,}</td></tr>"
+                f"<tr><td style='{td_l}'><b>Street Route Interpolated</b> "
+                f"<span style='color:{t['muted']}; font-size:7.5pt;'>(between GPS fixes)</span></td>"
+                f"<td style='{td_r}'>{transit_n:,}</td></tr>"
+                f"{extra_bound_row}"
+                f"<tr style='background-color:{t['tbl_alt_bg']};'>"
+                f"<td style='{td_l}'><b>Unassigned Gaps</b> "
+                f"<span style='color:{t['muted']}; font-size:7.5pt;'>(GPS off, kept blank)</span></td>"
+                f"<td style='{td_r}'>{d.unresolved_count:,}</td></tr></table>"
+            )
+
+            blocks.append(
+                f"<div style='margin-top:5px; font-size:7.8pt; color:{t['h3']};'>"
+                "<b>Next:</b> Open <b>QGIS</b> tab &rarr; click "
+                "<b>Add Trajectory Layers to Map</b>.</div>"
+            )
+
+        blocks.append("</div>")
+        return "".join(blocks)
+
+    def render_summary(
+        self,
+        result: Optional[MergeResult],
+        cv_report: Optional[ValidationReport],
+    ) -> None:
+        """Render rich HTML summary into merge_summary_text and scroll to top."""
+        if result is None and cv_report is None:
+            self.merge_summary_text.clear()
+            return
+        self.merge_summary_text.setHtml(self.format_diagnostics_html(result, cv_report))
+        vbar = self.merge_summary_text.verticalScrollBar()
+        if vbar is not None:
+            vbar.setValue(0)
 
     def export_csv(self, path: Optional[str | Path] = None) -> Optional[Path]:
         """Export reconstructed MergeResult records to a typed UTF-8 CSV file."""
@@ -439,10 +758,16 @@ class MergeTab(QWidget):
         if self.dock.merge_result is None:
             self.dock._notify_warning("Run Merge before exporting GeoJSON.")
             return None
+        combo_data = self.geojson_kind_combo.currentData()
+        default_kind = (
+            str(combo_data)
+            if isinstance(combo_data, str) and combo_data
+            else self.geojson_kind_combo.currentText().strip() or "points"
+        )
         kind = (
             layer_kind
             if (isinstance(layer_kind, str) and layer_kind)
-            else self.geojson_kind_combo.currentText().strip() or "points"
+            else default_kind
         )
         if not explicit:
             default_p = str(
@@ -464,11 +789,18 @@ class MergeTab(QWidget):
 
     def restore_settings(self, s: object, p: str) -> None:
         """Restore MergeTab routing and spatio-temporal reconstruction settings safely."""
+        default_routing = "Auto OpenStreetMap Streets (Recommended)"
         r_prov = safe_qsettings_str(
-            s.value(f"{p}/routing_provider", "Disabled"), "Disabled"  # type: ignore[attr-defined]
+            s.value(f"{p}/routing_provider", default_routing), default_routing  # type: ignore[attr-defined]
         )
         if self.routing_combo.findText(r_prov) >= 0:
             self.routing_combo.setCurrentText(r_prov)
+        self.smart_autopilot_check.setChecked(
+            safe_qsettings_bool(
+                s.value(f"{p}/smart_autopilot", True), True  # type: ignore[attr-defined]
+            )
+        )
+        self._on_smart_autopilot_toggled(self.smart_autopilot_check.isChecked())
         raw_url = safe_qsettings_str(
             s.value(f"{p}/routing_url", ""), ""  # type: ignore[attr-defined]
         ).strip()
@@ -543,6 +875,7 @@ class MergeTab(QWidget):
         """Persist MergeTab routing and spatio-temporal reconstruction settings."""
         sv = s.setValue  # type: ignore[attr-defined]
         sv(f"{p}/routing_provider", self.routing_combo.currentText())
+        sv(f"{p}/smart_autopilot", self.smart_autopilot_check.isChecked())
         sv(f"{p}/routing_url", self.osrm_url_edit.text())
         sv(f"{p}/routing_linear_fallback", self.linear_fallback_check.isChecked())
         sv(f"{p}/exact_match_seconds", float(self.exact_match_seconds_spin.value()))
@@ -557,6 +890,7 @@ class MergeTab(QWidget):
     def connect_settings_signals(self, callback: object) -> None:
         """Connect MergeTab controls to dock _save_settings slot."""
         for chk in (
+            self.smart_autopilot_check,
             self.linear_fallback_check,
             self.enable_spike_filter_check,
             self.mask_sentinel_zeros_check,

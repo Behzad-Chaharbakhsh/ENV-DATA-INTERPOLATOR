@@ -2,7 +2,7 @@
 
 ## Suggested Citation
 
-Behzad Chaharbakhsh (2026). *Environmental Data Interpolator by BCH* (Version 1.0.0) [Computer software]. https://github.com/Behzad-Chaharbakhsh/ENV-DATA-INTERPOLATOR
+Behzad Chaharbakhsh (2026). *Environmental Data Interpolator by BCH* (Version 1.1.0) [Computer software]. https://github.com/Behzad-Chaharbakhsh/ENV-DATA-INTERPOLATOR
 
 ## Suggested Acknowledgment
 

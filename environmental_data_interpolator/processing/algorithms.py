@@ -124,6 +124,7 @@ SURFACE_MODES: list[str] = [
     "corridor_ribbon",
     "extruded_25d",
     "none",
+    "dwell_hubs",
 ]
 
 SURFACE_MODE_ALIASES: dict[str, str] = {
@@ -141,6 +142,8 @@ SURFACE_MODE_ALIASES: dict[str, str] = {
     "dwell_columns_25d": "extruded_25d",
     "extruded_columns": "extruded_25d",
     "columns": "extruded_25d",
+    "stationary_hubs": "dwell_hubs",
+    "hub_rings": "dwell_hubs",
     "off": "none",
     "disabled": "none",
 }

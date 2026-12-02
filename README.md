@@ -3,13 +3,14 @@
 ### *Spatio-Temporal Trajectory Reconstruction, Street-Network Map-Matching, and Calibrated Uncertainty Quantification for Opportunistic Mobile Urban Air-Quality Sensing in QGIS*
 
 [![CI](https://github.com/Behzad-Chaharbakhsh/ENV-DATA-INTERPOLATOR/actions/workflows/ci.yml/badge.svg)](https://github.com/Behzad-Chaharbakhsh/ENV-DATA-INTERPOLATOR/actions/workflows/ci.yml)
+[![QGIS Official Plugin #7223](https://img.shields.io/badge/QGIS%20Plugin%20Repo-%237223%20Official-589632?logo=qgis&logoColor=white)](https://plugins.qgis.org/plugins/environmental_data_interpolator/)
 [![QGIS 3.28+](https://img.shields.io/badge/QGIS-3.28%2B%20%7C%20Qt5%20%26%20Qt6-589632?logo=qgis&logoColor=white)](https://qgis.org)
 [![License: GPL v3+](https://img.shields.io/badge/License-GPLv3%2B-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Release-v1.0.0-0A66C2.svg)](environmental_data_interpolator/metadata.txt)
+[![Version](https://img.shields.io/badge/Release-v1.1.0-0A66C2.svg)](environmental_data_interpolator/metadata.txt)
 [![Zero External Pip Dependencies](https://img.shields.io/badge/Dependencies-Stock%20PyQGIS%20Only-0f766e.svg)](#5-installation--quick-start)
 
 > **Author:** **Behzad Chaharbakhsh** — *Independent Researcher & Geospatial Software Developer* (`b.chaharbakhsh@studenti.polito.it` · [LinkedIn](https://www.linkedin.com/in/behzad-chaharbakhsh))  
-> **Full Mathematical Monograph:** [`docs/METHODOLOGY.md`](docs/METHODOLOGY.md) · **Ready-to-Install QGIS Package:** [`dist/environmental_data_interpolator.zip`](dist/environmental_data_interpolator.zip)
+> **Official QGIS Plugin Page:** [`plugins.qgis.org/plugins/environmental_data_interpolator`](https://plugins.qgis.org/plugins/environmental_data_interpolator/) · **Full Mathematical Monograph:** [`docs/METHODOLOGY.md`](docs/METHODOLOGY.md) · **Release ZIP:** [`dist/environmental_data_interpolator.zip`](dist/environmental_data_interpolator.zip)
 
 ---
 
@@ -17,7 +18,7 @@
 
 Opportunistic mobile environmental sensing—pairing high-cadence personal air-quality monitors (NO₂, VOC, PM₁₀, PM₂.₅, PM₁) with consumer smartphone GNSS loggers—resolves street-canyon exposure gradients that sparse fixed monitoring networks cannot capture (Hasenfratz et al., 2015; Apte et al., 2017). Yet in real-world pedestrian, cycling, and multi-modal urban campaigns, environmental observations outnumber valid GNSS fixes by 4×–10×, while raw location streams suffer from severe non-line-of-sight (NLOS) multipath reflections (Groves, 2011) and prolonged indoor dropouts. Conventional preprocessing heuristics—such as wide-window nearest-timestamp snapping or unconstrained linear interpolation in geographic degrees—introduce metric anisotropy, cut diagonally across building blocks at intersections, and fabricate multi-hour stationary pollution hotspots.
 
-**Environmental Data Interpolator by BCH** (`environmental_data_interpolator`, v1.0.0) is an open-source, zero-dependency **PyQGIS research framework** (`QGIS 3.28+`, Qt5 & Qt6 compatible) that formulates mobile sensor alignment as a constrained spatio-temporal state-estimation and empirical uncertainty-calibration problem. Evaluated under **strictly out-of-fold** Leave-One-Out (`LOOCV`) and contiguous temporal block-holdout (`60 s`, `180 s`, `300 s`) cross-validation (Roberts et al., 2017) on (A) a 6.33-day metropolitan field campaign in **Turin and Collegno, Italy** (7,147 environmental records; 1,666 raw GNSS fixes) and (B) a controlled multi-turn urban street-grid network benchmark with known ground truth, the framework **reduces `LOOCV` median error by 18.2%–20.0% relative to metric linear interpolation** (`16.43–16.80 m` vs. `20.53 m`) and **by 54.0%–55.0% relative to nearest-anchor matching** (`36.48 m`), cuts street-grid intersection **RMSE by 18.4%–21.2% vs. linear chords** when paired with offline `qgis.analysis` HMM–Viterbi map-matching, and achieves **92.9%–94.8% out-of-fold empirical coverage** (vs. `66.8%–73.6%` for uncalibrated linear chords and `8.0%–17.9%` for nearest-anchor) using prism-bounded empirically calibrated 95% uncertainty regions.
+**Environmental Data Interpolator by BCH** (`environmental_data_interpolator`, v1.1.0) is an open-source, zero-dependency **PyQGIS research framework** (`QGIS 3.28+`, Qt5 & Qt6 compatible) that formulates mobile sensor alignment as a constrained spatio-temporal state-estimation and empirical uncertainty-calibration problem. Evaluated under **strictly out-of-fold** Leave-One-Out (`LOOCV`) and contiguous temporal block-holdout (`60 s`, `180 s`, `300 s`) cross-validation (Roberts et al., 2017) on (A) a 6.33-day metropolitan field campaign in **Turin and Collegno, Italy** (7,147 environmental records; 1,666 raw GNSS fixes) and (B) a controlled multi-turn urban street-grid network benchmark with known ground truth, the framework **reduces `LOOCV` median error by 18.2%–20.0% relative to metric linear interpolation** (`16.43–16.80 m` vs. `20.53 m`) and **by 54.0%–55.0% relative to nearest-anchor matching** (`36.48 m`), cuts street-grid intersection **RMSE by 18.4%–21.2% vs. linear chords** when paired with offline `qgis.analysis` HMM–Viterbi map-matching, and achieves **92.9%–94.8% out-of-fold empirical coverage** (vs. `66.8%–73.6%` for uncalibrated linear chords and `8.0%–17.9%` for nearest-anchor) using prism-bounded empirically calibrated 95% uncertainty regions.
 
 <p align="center">
   <img src="docs/figures/turin_publication_map.png" alt="Publication Cartographic Output on the Turin and Collegno Mobile Air-Quality Campaign" width="96%"/>
@@ -168,16 +169,17 @@ ENV-DATA-INTERPOLATOR/
 
 ## 5. Installation & Quick Start
 
-### Option 1 — Install Directly from Release ZIP (Recommended)
-1. Download [`dist/environmental_data_interpolator.zip`](dist/environmental_data_interpolator.zip) from this repository.
-2. Open **QGIS Desktop** (`3.28` or newer) → **Plugins → Manage and Install Plugins… → Install from ZIP**.
-3. Select `environmental_data_interpolator.zip` and click **Install Plugin**.
-4. Launch via **Vector → Environmental Data Interpolator by BCH** (or the main toolbar icon), click **Load Sample Data** in the **Input** tab, and click **Run Merge** / **Run Cross-Validation** in the **Merge** tab.
+### Option 1 — Install Directly Inside QGIS (Official QGIS Plugin Repository — Recommended)
+1. Open **QGIS Desktop** (`3.28` or newer) → **Plugins → Manage and Install Plugins… → All**.
+2. Search for **`Environmental Data Interpolator by BCH`** (Official Plugin [`#7223`](https://plugins.qgis.org/plugins/environmental_data_interpolator/)) and click **Install Plugin**.
+3. Launch via **Vector → Environmental Data Interpolator by BCH** (or the main toolbar icon), click **Load Sample Data** in the **Input** tab, and click **Run Merge** / **Run Cross-Validation** in the **Merge** tab.
 
-### Option 2 — Development / Profile Installation from Source
+### Option 2 — Install from GitHub Release ZIP (Offline / Preview Builds)
+1. Download [`dist/environmental_data_interpolator.zip`](dist/environmental_data_interpolator.zip) from this repository (or the latest GitHub Release).
+2. Open **QGIS Desktop** (`3.28` or newer) → **Plugins → Manage and Install Plugins… → Install from ZIP**, select `environmental_data_interpolator.zip`, and click **Install Plugin**.
+
+### Option 3 — Development / Profile Installation from Source
 Copy the [`environmental_data_interpolator/`](environmental_data_interpolator) package folder into your active QGIS profile plugins directory (`<QGIS_profile>/python/plugins/environmental_data_interpolator`), restart QGIS, and enable the plugin under **Plugins → Manage and Install Plugins… → Installed**.
-
-> **Official QGIS Plugin Repository (`plugins.qgis.org`):** Version `1.0.0` has been submitted to `plugins.qgis.org` and passes all 7 automated compliance and security stages. Once OSGeo maintainer review is finalized, it will also be installable directly via **Plugins → Manage and Install Plugins… → All** by searching **`Environmental Data Interpolator by BCH`**.
 
 ### Reproducible Packaging & Automated Test Suite
 ```bash
@@ -196,7 +198,7 @@ xvfb-run -a python3 -B e2e_tests/run_e2e.py
 
 If this software or methodology contributes to an academic publication, thesis, technical report, or lecture, please cite:
 
-> Chaharbakhsh, B. (2026). *Environmental Data Interpolator by BCH: Spatio-Temporal Trajectory Reconstruction and Calibrated Uncertainty Quantification for Mobile Urban Sensing in QGIS* (Version 1.0.0) [Computer software]. https://github.com/Behzad-Chaharbakhsh/ENV-DATA-INTERPOLATOR
+> Chaharbakhsh, B. (2026). *Environmental Data Interpolator by BCH: Spatio-Temporal Trajectory Reconstruction and Calibrated Uncertainty Quantification for Mobile Urban Sensing in QGIS* (Version 1.1.0) [Computer software]. Official QGIS Plugin Repository (#7223) & GitHub: https://github.com/Behzad-Chaharbakhsh/ENV-DATA-INTERPOLATOR
 
 Machine-readable citation metadata is available in [`CITATION.cff`](CITATION.cff) (supported natively via GitHub's *Cite this repository* button).
 
